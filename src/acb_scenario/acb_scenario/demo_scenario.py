@@ -184,6 +184,11 @@ class DemoScenario:
             idx = min(self.spawn_index, len(spawn_points) - 1)
             spawn_transform = spawn_points[idx]
             self.vehicle = world.spawn_actor(vehicle_bp, spawn_transform)
+            # Parked until its driver asks it to move: acb_bridge leaves a car at rest as its
+            # spawner left it until a command asks for motion (scensim issue 204), and a free
+            # car could roll on a grade meanwhile. The first motion command replaces this.
+            self.vehicle.apply_control(
+                carla.VehicleControl(throttle=0.0, brake=1.0, hand_brake=True))
             print(
                 f"Spawned hero vehicle: {self.vehicle.type_id} "
                 f"ID={self.vehicle.id} "

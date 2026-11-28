@@ -539,6 +539,31 @@ const STALL_WARN_INTERVAL: Duration = Duration::from_secs(15);
 /// service brake finishes the stop. Same threshold as the emergency branch.
 const HANDBRAKE_ENGAGE_SPEED_MPS: f64 = 0.1;
 
+/// Logged once per process: stop commands left unapplied before the first motion command.
+static PRE_MOTION_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a command asks the vehicle to move: a speed either way, or a positive acceleration.
+fn asks_for_motion(cmd_velocity: f64, cmd_accel: f64) -> bool {
+    cmd_velocity.abs() > 0.01 || cmd_accel > 0.01
+}
+
+/// Whether to leave a command unapplied (scensim issue 204): before the vehicle session's first
+/// command asking for motion, a stop command to a car at rest (STANDSTILL_MPS) has nothing to
+/// stop, and applying it would park again a car that its world server released for a start
+/// speed (simple_pilot's pre-start hold is v 0, accel -1.5, which the handbrake rule below then
+/// holds). Until the first motion command the car stays as its spawner left it. A command to a
+/// moving car always applies, brake requests included, so an emergency stop is never ignored.
+fn skip_before_motion(
+    motion_commanded: bool,
+    cmd_velocity: f64,
+    cmd_accel: f64,
+    speed: f64,
+) -> bool {
+    !motion_commanded
+        && !asks_for_motion(cmd_velocity, cmd_accel)
+        && speed < crate::longitudinal_map::STANDSTILL_MPS
+}
+
 /// Whether to hold the vehicle with the handbrake this tick: always in PARK; otherwise on
 /// a commanded standstill (velocity and acceleration both ~0 or braking) once the car has
 /// actually come to rest (`HANDBRAKE_ENGAGE_SPEED_MPS`). Holding stops CARLA's automatic
@@ -641,6 +666,9 @@ struct AppliedState {
     /// from the sign of the commanded velocity, so a stack with no `vehicle_cmd_gate`
     /// still reverses.
     gear_commanded: bool,
+    /// Whether a control command in this vehicle session has asked for motion yet
+    /// (`skip_before_motion`, scensim issue 204).
+    motion_commanded: bool,
     /// Whether Autoware has declared an emergency on `/control/command/emergency_cmd`.
     ///
     /// `vehicle_cmd_gate` raises this when the stack decides the vehicle must stop now --
@@ -674,6 +702,7 @@ impl Default for AppliedState {
             hazard_lights: autoware_vehicle_msgs::msg::HazardLightsReport::DISABLE,
             braking: false,
             gear_commanded: false,
+            motion_commanded: false,
             // Not in an emergency until Autoware says so. Defaulting the other way would
             // hold the vehicle whenever the topic is absent, which is most bench setups.
             emergency: false,
@@ -1485,6 +1514,10 @@ impl VehicleControlBridge {
                 };
             }
             state.braking = accel < -0.01;
+            let motion_before = state.motion_commanded;
+            if asks_for_motion(cmd.longitudinal.velocity as f64, accel as f64) {
+                state.motion_commanded = true;
+            }
             let tire_angle = steer_dynamics_step(
                 steer_dynamics,
                 state.steer_actuator,
@@ -1492,9 +1525,9 @@ impl VehicleControlBridge {
                 now_sim_s,
             );
             state.steer_actuator = Some((tire_angle, now_sim_s));
-            (*state, tire_angle)
+            (*state, tire_angle, motion_before)
         };
-        let (applied, tire_angle) = applied;
+        let (applied, tire_angle, motion_before) = applied;
 
         // Recorded after the vehicle lock is released: state-then-vehicle is the lock order.
         let mut sent_steer: Option<f32> = None;
@@ -1554,6 +1587,20 @@ impl VehicleControlBridge {
                 .velocity()
                 .map(|vel| (vel.x as f64).hypot(vel.y as f64))
                 .unwrap_or(0.0);
+            if skip_before_motion(
+                motion_before,
+                cmd.longitudinal.velocity as f64,
+                accel as f64,
+                speed,
+            ) {
+                if !PRE_MOTION_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::info!(
+                        "A stop command to the car at rest before any command asked it to move: \
+                         not applied, the car stays as its spawner left it (scensim issue 204)"
+                    );
+                }
+                return Ok(());
+            }
             // An emergency overrides the control command entirely, so it is decided before
             // any of the pedal-map work below. Autoware publishes it on its own topic so
             // that it still holds when the control command does not; blending the two would
@@ -2164,6 +2211,35 @@ mod tests {
         assert_eq!(c.brake, 1.0);
         assert!(c.hand_brake);
         assert!(c.reverse, "the gear is not the watchdog's to change");
+    }
+
+    /// scensim issue 204: before the vehicle session's first command asking for motion, a
+    /// stop command to a car at rest is not applied, so a car its world server released for a
+    /// start speed is not parked again by the pilot's pre-start hold (simple_pilot's is v 0,
+    /// accel -1.5). A command to a moving car always applies, brake requests included.
+    #[test]
+    fn a_hold_at_rest_before_the_first_motion_command_is_not_applied() {
+        // (1) the pilot's hold, car at rest, nothing asked to move yet: skipped
+        assert!(skip_before_motion(false, 0.0, -1.5, 0.0));
+        assert!(skip_before_motion(false, 0.0, 0.0, 0.05));
+        // (2) a brake request to a car moving at its start speed: applied at once
+        assert!(!skip_before_motion(false, 0.0, -6.0, 10.0));
+        assert!(!skip_before_motion(false, 0.0, -1.5, 0.2));
+        // (3) once motion was asked for, every command applies as before
+        assert!(!skip_before_motion(true, 0.0, -1.5, 0.0));
+        // a motion command itself is never skipped
+        assert!(!skip_before_motion(false, 5.0, 0.0, 0.0));
+        assert!(!skip_before_motion(false, 0.0, 0.5, 0.0));
+        assert!(!skip_before_motion(false, -1.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn what_asks_for_motion() {
+        assert!(asks_for_motion(0.5, 0.0));
+        assert!(asks_for_motion(-0.5, 0.0));
+        assert!(asks_for_motion(0.0, 0.3));
+        assert!(!asks_for_motion(0.0, -1.5));
+        assert!(!asks_for_motion(0.005, 0.005));
     }
 
     #[test]
