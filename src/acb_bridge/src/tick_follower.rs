@@ -346,9 +346,12 @@ mod tests {
     /// cores); a stopwatch assertion must hold with it added.
     const LOAD_SLACK: Duration = Duration::from_secs(2);
 
-    /// A frame pushed from another thread wakes a waiting drain before its timeout.
+    /// A frame pushed from another thread wakes a waiting drain before its timeout. A drain that
+    /// waited it out would return the frame too, so its time is the only witness (issue 237):
+    /// at most half the timeout, with a loaded host's slack.
     #[test]
     fn a_push_wakes_a_waiting_drain() {
+        const TIMEOUT: Duration = Duration::from_secs(60);
         let q = Arc::new(TickQueue::<MockFrame>::new(8));
         let pusher = q.clone();
         let t = std::thread::spawn(move || {
@@ -356,9 +359,9 @@ mod tests {
             pusher.push(MockFrame(42));
         });
         let start = std::time::Instant::now();
-        let d = q.drain_newest(Duration::from_secs(5), None);
+        let d = q.drain_newest(TIMEOUT, None);
         t.join().unwrap();
         assert_eq!(d.newest, Some(MockFrame(42)));
-        assert!(start.elapsed() + LOAD_SLACK < Duration::from_secs(2));
+        assert!(start.elapsed() + LOAD_SLACK < TIMEOUT / 2);
     }
 }
