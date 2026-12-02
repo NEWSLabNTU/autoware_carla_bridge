@@ -10,7 +10,10 @@
 //! - `verify` (under a scenario: the CARLA world server applied it after the spawn):
 //!   acb_bridge reads the physics back and refuses a car that does not run it.
 //!
-//! Both refuse a hero whose blueprint is not the file's, naming both.
+//! Both refuse a hero whose blueprint is not the file's, naming both. With `carla_physics`
+//! none under `verify`, [`crate::physics_none`] refuses a hero the world server put on the
+//! vehicle spec's physics anyway: the bridge would drive it with the blueprint's pedal maps
+//! (scensim issue 247).
 //!
 //! And both keep at it while the hero drives ([`Keeper`]): CARLA 0.9.16 puts a blueprint's
 //! own tire friction (3.5 for the Model 3) back on live vehicles of that blueprint whenever

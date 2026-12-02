@@ -1250,8 +1250,42 @@ fn main() -> Result<()> {
     let mut vehicle_config = sensor_config::VehicleConfig::from_file(&params.vehicle_config)?;
     check_spec_hash(&vehicle_config.spec_hash, &params.autoware_spec_hash_file);
     // The vehicle spec's physics (roadmap 051 K3): put on, or checked on, every hero.
+    // carla_physics none under a scenario (verify): the spec's file for this car, to refuse a
+    // hero the world server put on it anyway (scensim issue 247, physics_none)
+    let mut undeclared_spec = None;
     let carla_physics = if params.carla_physics.is_empty() || params.carla_physics == "none" {
         tracing::info!("carla_physics none: the hero runs its blueprint's own physics");
+        let mode = vehicle_physics::Mode::parse(&params.carla_physics_mode)
+            .map_err(error::BridgeError::ConfigError)?;
+        if mode == vehicle_physics::Mode::Verify {
+            match physics_none::spec_file_for(
+                &physics_none::ament_prefixes(),
+                &vehicle_config.spec_hash,
+                physics_none::BUILD_BODY,
+            ) {
+                Some(path) => match vehicle_physics::Physics::load(&path) {
+                    Ok(p) => {
+                        tracing::info!(
+                            "carla_physics none (verify): a hero on the vehicle spec's physics \
+                             ({}) is refused (scensim issue 247)",
+                            path.display()
+                        );
+                        undeclared_spec = Some((p, path));
+                    }
+                    Err(e) => tracing::warn!(
+                        "carla_physics none (verify): cannot read {} ({e}); a hero the world \
+                         server put on the spec's physics goes unnoticed",
+                        path.display()
+                    ),
+                },
+                None => tracing::warn!(
+                    "carla_physics none (verify): no {} for spec {:?} in the ament prefixes; a \
+                     hero the world server put on the spec's physics goes unnoticed",
+                    physics_none::BUILD_BODY.file_name(),
+                    vehicle_config.spec_hash
+                ),
+            }
+        }
         None
     } else {
         let file = vehicle_physics::file_for_build(std::path::Path::new(&params.carla_physics));
@@ -1426,6 +1460,58 @@ fn main() -> Result<()> {
                     pump_ros_for(&mut executor, Duration::from_secs(5));
                     continue;
                 }
+            }
+        }
+
+        if let (None, Some((spec, path))) = (&carla_physics, &undeclared_spec) {
+            // The world server applies a tick after it sees the hero: watch for as long as the
+            // verify check waits for it (20 x 0.5 s).
+            let episode = world.id().unwrap_or(0);
+            let drifts = drift_ledger.count(episode, hero_vehicle.id());
+            let mut refused = None;
+            for i in 0..20 {
+                if i > 0 {
+                    pump_ros_for(&mut executor, Duration::from_millis(500));
+                }
+                match hero_vehicle.physics_control() {
+                    Ok(control) => {
+                        let back = vehicle_physics::read_back(&control);
+                        refused = physics_none::refusal_for_build(spec, &back, path);
+                        if refused.is_some() {
+                            break;
+                        }
+                    }
+                    Err(e) => tracing::warn!("read the hero's physics back: {e}"),
+                }
+            }
+            if let Some(why) = refused {
+                if drifts >= vehicle_physics::MAX_DRIFT_EXITS {
+                    tracing::error!(
+                        "{why}. This bridge ended the run {drifts} times on this hero (actor \
+                         {}) in episode {episode}; not attaching, looking again in 30 s",
+                        hero_vehicle.id()
+                    );
+                    pump_ros_for(&mut executor, Duration::from_secs(30));
+                    continue;
+                }
+                let n = drift_ledger
+                    .record(episode, hero_vehicle.id())
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(
+                            "Recording the exit in {}: {e}",
+                            drift_ledger.path().display()
+                        );
+                        0
+                    });
+                tracing::error!(
+                    "{why}. Ending the run, exit status {} (exit {n} of {} on hero {} in \
+                     episode {episode}; after that a respawned bridge refuses this hero)",
+                    vehicle_physics::PHYSICS_DRIFT_EXIT,
+                    vehicle_physics::MAX_DRIFT_EXITS,
+                    hero_vehicle.id()
+                );
+                log_writer::flush();
+                std::process::exit(vehicle_physics::PHYSICS_DRIFT_EXIT);
             }
         }
 
