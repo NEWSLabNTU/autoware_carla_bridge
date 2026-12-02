@@ -16,6 +16,7 @@ mod log_writer;
 mod longitudinal_map;
 mod map_projector;
 mod pedal_lag;
+mod physics_none;
 mod sensor_config;
 mod sensor_release;
 mod tf_bridge;
