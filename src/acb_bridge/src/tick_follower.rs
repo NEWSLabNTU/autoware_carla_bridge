@@ -342,6 +342,10 @@ mod tests {
         assert_eq!(d.newest, Some(MockFrame(3)));
     }
 
+    /// Issue 237: what a loaded host adds to a short call (2.82 ms for 141 us at load 35 on 32
+    /// cores); a stopwatch assertion must hold with it added.
+    const LOAD_SLACK: Duration = Duration::from_secs(2);
+
     /// A frame pushed from another thread wakes a waiting drain before its timeout.
     #[test]
     fn a_push_wakes_a_waiting_drain() {
@@ -355,6 +359,6 @@ mod tests {
         let d = q.drain_newest(Duration::from_secs(5), None);
         t.join().unwrap();
         assert_eq!(d.newest, Some(MockFrame(42)));
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() + LOAD_SLACK < Duration::from_secs(2));
     }
 }
