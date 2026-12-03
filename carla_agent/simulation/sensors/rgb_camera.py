@@ -1,4 +1,3 @@
-import weakref
 
 import numpy as np
 from carla import (
@@ -36,7 +35,7 @@ class RgbCamera(object):
         )
 
         # We need a weak reference to self to avoid circular reference.
-        weak_self = weakref.ref(self)
+        # weak_self = weakref.ref(self)
         # sensor.listen(lambda image: RgbCamera._private_callback(weak_self, image))
 
         self.sensor = sensor

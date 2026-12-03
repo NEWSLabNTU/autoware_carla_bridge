@@ -10,9 +10,8 @@ records the wheel angle per tick. Everything is timed in CARLA sim time.
 Requires: acb_bridge running and attached to a hero vehicle, and vehicle_cmd_gate stopped so
 nothing else publishes on the topic.
 """
-import math, sys, time
+import math, time
 import carla, rclpy
-from rclpy.node import Node
 from autoware_control_msgs.msg import Control
 
 DT = 0.1                 # production step: the adapter sets fixed_delta_seconds=0.1

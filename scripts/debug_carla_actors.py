@@ -41,7 +41,7 @@ def main():
     print(f"\nWalkers: {len(walkers)}")
 
     # Check for actors that might be vehicles but not matching filter
-    print(f"\n=== All Actors by Type ===")
+    print("\n=== All Actors by Type ===")
     actor_types = {}
     for actor in actors:
         type_id = actor.type_id

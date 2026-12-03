@@ -4,9 +4,10 @@
 # acb's lint and tests need its build: clippy and nextest compile against the ROS 2 message
 # bindings the colcon build generates (.cargo/config.toml), on Autoware 1.5.0. So the PR lane
 # and the queue lane are one job, `just ci` (build at the deps/ pins, autoware_sim_vehicle and
-# sim_vehicle_spec; rustfmt and clippy; nextest and the build-jobs test) plus carla_map_gen's
-# tests, in ghcr.io/newslabntu/scensim-ci, compiled through sccache (the Actions cache), as
-# scensim's queue lane does. It runs for pull_request, merge_group, nightly and dispatch.
+# sim_vehicle_spec; rustfmt, clippy and ruff F; nextest, the build-jobs and lint-rule tests)
+# plus carla_map_gen's tests, in ghcr.io/newslabntu/scensim-ci, compiled through sccache (the
+# Actions cache), as scensim's queue lane does. It runs for pull_request, merge_group, nightly
+# and dispatch.
 #
 # No CARLA server: nextest's 317 tests are unit tests, none ignored (measured on a lab host
 # with nothing on ports 2000-2002). carla_map_gen's three test_repair_signal_links tests skip
@@ -61,13 +62,13 @@ jobs:
           start=$(date +%s)
           just build
           echo "just build: $(( $(date +%s) - start )) s on $(nproc) cores" >> "$GITHUB_STEP_SUMMARY"
-      - name: just check (rustfmt, clippy)
+      - name: just check (rustfmt, clippy, ruff F)
         run: |
           set -e
           start=$(date +%s)
           just check
           echo "just check: $(( $(date +%s) - start )) s" >> "$GITHUB_STEP_SUMMARY"
-      - name: just test (nextest, the build-jobs test)
+      - name: just test (nextest, the build-jobs and lint-rule tests)
         run: |
           set -e
           start=$(date +%s)

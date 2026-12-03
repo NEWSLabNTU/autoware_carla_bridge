@@ -1,5 +1,4 @@
 import math
-import weakref
 
 import carla
 
@@ -28,7 +27,7 @@ class RadarSensor(object):
         self.sensor = world.spawn_actor(bp, trans, attach_to=self._parent)
 
         # We need a weak reference to self to avoid circular reference.
-        weak_self = weakref.ref(self)
+        # weak_self = weakref.ref(self)
         # self.sensor.listen(lambda radar_data: RadarSensor._Radar_callback(weak_self, radar_data))
 
     @staticmethod

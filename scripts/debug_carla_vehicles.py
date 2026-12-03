@@ -27,30 +27,30 @@ def dump_vehicle_state(vehicle):
     location = transform.location
     rotation = transform.rotation
 
-    print(f"\nTransform:")
+    print("\nTransform:")
     print(f"  Location: x={location.x:.2f}, y={location.y:.2f}, z={location.z:.2f}")
     print(f"  Rotation: pitch={rotation.pitch:.2f}, yaw={rotation.yaw:.2f}, roll={rotation.roll:.2f}")
 
     # Velocity
     velocity = vehicle.get_velocity()
     speed = (velocity.x**2 + velocity.y**2 + velocity.z**2)**0.5
-    print(f"\nVelocity:")
+    print("\nVelocity:")
     print(f"  Vector: x={velocity.x:.2f}, y={velocity.y:.2f}, z={velocity.z:.2f}")
     print(f"  Speed: {speed:.2f} m/s ({speed * 3.6:.2f} km/h)")
 
     # Angular velocity
     angular_vel = vehicle.get_angular_velocity()
-    print(f"\nAngular Velocity:")
+    print("\nAngular Velocity:")
     print(f"  x={angular_vel.x:.2f}, y={angular_vel.y:.2f}, z={angular_vel.z:.2f}")
 
     # Acceleration
     accel = vehicle.get_acceleration()
-    print(f"\nAcceleration:")
+    print("\nAcceleration:")
     print(f"  x={accel.x:.2f}, y={accel.y:.2f}, z={accel.z:.2f}")
 
     # Control
     control = vehicle.get_control()
-    print(f"\nControl:")
+    print("\nControl:")
     print(f"  Throttle: {control.throttle:.3f}")
     print(f"  Steer: {control.steer:.3f}")
     print(f"  Brake: {control.brake:.3f}")
@@ -61,7 +61,7 @@ def dump_vehicle_state(vehicle):
 
     # Physics control
     physics = vehicle.get_physics_control()
-    print(f"\nPhysics:")
+    print("\nPhysics:")
     print(f"  Mass: {physics.mass:.2f} kg")
     print(f"  Max RPM: {physics.max_rpm:.0f}")
     print(f"  Drag Coefficient: {physics.drag_coefficient:.3f}")
@@ -71,7 +71,7 @@ def dump_vehicle_state(vehicle):
     print(f"\nTraffic Light State: {traffic_light_state}")
 
     # Attributes
-    print(f"\nAttributes:")
+    print("\nAttributes:")
     for attr in vehicle.attributes:
         print(f"  {attr}: {vehicle.attributes[attr]}")
 
@@ -92,7 +92,7 @@ def main():
 
         world = client.get_world()
         print(f"Connected to CARLA world: {world.get_map().name}")
-        print(f"")
+        print("")
 
         # Get all actors
         all_actors = world.get_actors()

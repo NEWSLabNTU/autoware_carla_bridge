@@ -56,7 +56,7 @@ def main():
         wp_y = [wp.transform.location.y for wp in waypoints]
         wp_z = [wp.transform.location.z for wp in waypoints]
 
-        print(f"\nActual Map Bounds (from waypoints):")
+        print("\nActual Map Bounds (from waypoints):")
         print(f"X range: {min(wp_x):.2f} to {max(wp_x):.2f} cm ({min(wp_x)/100:.2f} to {max(wp_x)/100:.2f} m)")
         print(f"Y range: {min(wp_y):.2f} to {max(wp_y):.2f} cm ({min(wp_y)/100:.2f} to {max(wp_y)/100:.2f} m)")
         print(f"Z range: {min(wp_z):.2f} to {max(wp_z):.2f} cm ({min(wp_z)/100:.2f} to {max(wp_z)/100:.2f} m)")
@@ -87,7 +87,7 @@ def main():
         print(f"Within map: {in_x and in_y}")
 
         if not (in_x and in_y):
-            print(f"\n⚠ Position is OUTSIDE map bounds!")
+            print("\n⚠ Position is OUTSIDE map bounds!")
             print(f"  Distance from X bounds: {min(abs(autoware_x_cm - min(wp_x)), abs(autoware_x_cm - max(wp_x)))/100:.2f}m")
             print(f"  Distance from Y bounds: {min(abs(autoware_y_cm - min(wp_y)), abs(autoware_y_cm - max(wp_y)))/100:.2f}m")
 

@@ -1,4 +1,3 @@
-import weakref
 
 from carla import Actor, Location, Rotation, Transform
 
@@ -31,7 +30,7 @@ class LidarSensor(object):
         )
 
         # We need a weak reference to self to avoid circular reference.
-        weak_self = weakref.ref(self)
+        # weak_self = weakref.ref(self)
         # sensor.listen(lambda image: LidarSensor._private_callback(weak_self, image))
 
         self.sensor = sensor
