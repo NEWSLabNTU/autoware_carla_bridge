@@ -50,7 +50,7 @@ def main():
     auto_x = [n[0] for n in nodes]
     auto_y = [n[1] for n in nodes]
 
-    print(f"\n=== Autoware Map Bounds (from lanelet2) ===")
+    print("\n=== Autoware Map Bounds (from lanelet2) ===")
     print(f"X range: {min(auto_x):.2f} to {max(auto_x):.2f} meters")
     print(f"Y range: {min(auto_y):.2f} to {max(auto_y):.2f} meters")
     print(f"Center: ({(min(auto_x)+max(auto_x))/2:.2f}, {(min(auto_y)+max(auto_y))/2:.2f})")
@@ -67,7 +67,7 @@ def main():
     carla_x = [sp.location.x / 100.0 for sp in spawn_points]
     carla_y = [sp.location.y / 100.0 for sp in spawn_points]
 
-    print(f"\n=== CARLA Map Bounds ===")
+    print("\n=== CARLA Map Bounds ===")
     print(f"X range: {min(carla_x):.2f} to {max(carla_x):.2f} meters")
     print(f"Y range: {min(carla_y):.2f} to {max(carla_y):.2f} meters")
     print(f"Center: ({(min(carla_x)+max(carla_x))/2:.2f}, {(min(carla_y)+max(carla_y))/2:.2f})")
@@ -77,7 +77,7 @@ def main():
     offset_x = (min(auto_x) + max(auto_x))/2 - (min(carla_x) + max(carla_x))/2
     offset_y = (min(auto_y) + max(auto_y))/2 - (min(carla_y) + max(carla_y))/2
 
-    print(f"\n=== Calculated Offset ===")
+    print("\n=== Calculated Offset ===")
     print(f"Offset: ({offset_x:.2f}, {offset_y:.2f}) meters")
     print(f"Offset: ({offset_x*100:.1f}, {offset_y*100:.1f}) centimeters (for CARLA)")
 
@@ -86,7 +86,7 @@ def main():
     carla_x_corrected = (autoware_x - offset_x) * 100  # meters to cm
     carla_y_corrected = -(autoware_y - offset_y) * 100  # meters to cm, Y-flip
 
-    print(f"\n=== Corrected Coordinates ===")
+    print("\n=== Corrected Coordinates ===")
     print(f"Autoware pose: ({autoware_x:.2f}, {autoware_y:.2f}) meters")
     print(f"  - Subtract offset: ({autoware_x - offset_x:.2f}, {autoware_y - offset_y:.2f})")
     print(f"  - Convert to CARLA: ({carla_x_corrected:.1f}, {carla_y_corrected:.1f}) cm")

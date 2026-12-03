@@ -45,13 +45,13 @@ def main():
         print(f"  [{idx:3d}] ({loc.x:7.1f}, {loc.y:7.1f}, {loc.z:5.1f}) "
               f"yaw={rot.yaw:6.1f}° - distance: {dist:8.1f} cm ({dist/100:.1f}m)")
 
-    print(f"\nFirst spawn point (for reference):")
+    print("\nFirst spawn point (for reference):")
     loc = spawn_points[0].location
     rot = spawn_points[0].rotation
     print(f"  ({loc.x:.1f}, {loc.y:.1f}, {loc.z:.1f}) yaw={rot.yaw:.1f}°")
 
     # Print map bounds
-    print(f"\n=== Map Bounds ===")
+    print("\n=== Map Bounds ===")
     all_x = [sp.location.x for sp in spawn_points]
     all_y = [sp.location.y for sp in spawn_points]
     print(f"X range: {min(all_x):.1f} to {max(all_x):.1f}")

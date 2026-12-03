@@ -1,4 +1,3 @@
-import weakref
 
 import carla
 
@@ -27,7 +26,7 @@ class GnssSensor(object):
 
         # We need to pass the lambda a weak reference to self to avoid circular
         # reference.
-        weak_self = weakref.ref(self)
+        # weak_self = weakref.ref(self)
         # self.sensor.listen(lambda event: GnssSensor._on_gnss_event(weak_self, event))
 
     @staticmethod

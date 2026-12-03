@@ -24,7 +24,6 @@ try:
     pc = v.get_physics_control()
     wh = pc.wheels
     # Wheel positions are world centimetres at the current pose; use them for geometry.
-    import itertools
     fl, fr, rl = wh[0].position, wh[1].position, wh[2].position
     track = math.dist((fl.x, fl.y), (fr.x, fr.y)) / 100.0
     wheelbase = math.dist((fl.x, fl.y), (rl.x, rl.y)) / 100.0

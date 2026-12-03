@@ -164,6 +164,11 @@ check:
     unset CARLA_DIR
     cargo +nightly fmt --check
     cargo clippy --all-targets -- -D warnings
+    # ruff F (pyflakes) over this repository's Python, deps/ excluded: each submodule is linted
+    # in its own repository; .gitmodules' paths are read here so none slips in or out
+    subs=$(git config -f .gitmodules --get-regexp '^submodule\..*\.path$' | awk '{print $2}' | paste -sd, -)
+    test -n "$subs"
+    ruff check --isolated --select F --extend-exclude "$subs" .
 
 # Run tests with nextest
 test:
@@ -180,9 +185,9 @@ test:
     cargo nextest run --no-tests pass --no-fail-fast
     # just build's job count (scensim issue 121)
     PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q -p no:cacheprovider \
-        scripts/test_build_jobs.py
+        scripts/test_build_jobs.py scripts/test_lint_rule.py
 
-# Run CI checks: build, check (format + clippy), and tests
+# Run CI checks: build, check (format, clippy, ruff F), and tests
 ci: build check test
 
 # quality:=low saves memory but cannot change towns (load_world to another town segfaults;

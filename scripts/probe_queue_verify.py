@@ -12,7 +12,7 @@ If that reading is right, the delay is set by backlog rather than by any fixed c
 
 A fixed pipeline cost would instead give the same delay in phase 1 and phase 3.
 """
-import math, sys, time
+import math
 import carla, rclpy
 from autoware_control_msgs.msg import Control
 

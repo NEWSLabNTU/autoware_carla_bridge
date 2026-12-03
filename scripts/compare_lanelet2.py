@@ -130,7 +130,7 @@ def main():
     print(f"  Generated: {args.generated}")
 
     # Element counts
-    print(f"\n--- Element Counts ---")
+    print("\n--- Element Counts ---")
     for key in ("nodes", "ways", "relations"):
         r, g = ref[key], gen[key]
         diff = g - r
@@ -140,32 +140,32 @@ def main():
               f"diff={diff:>+8,} ({pct:>+.1f}%)")
 
     # Coordinate attributes
-    print(f"\n--- Node Attributes (sample of 100) ---")
+    print("\n--- Node Attributes (sample of 100) ---")
     print(f"  local_x/y:  ref={ref['local_coords_pct']}  gen={gen['local_coords_pct']}")
     print(f"  mgrs_code:  ref={ref['mgrs_codes_pct']}  gen={gen['mgrs_codes_pct']}")
 
     # Way types
-    print(f"\n--- Way Types ---")
+    print("\n--- Way Types ---")
     print_counter_comparison("type", ref["way_types"], gen["way_types"])
 
     # Lanelet subtypes
-    print(f"\n--- Lanelet Subtypes ---")
+    print("\n--- Lanelet Subtypes ---")
     print_counter_comparison("subtype", ref["lanelet_subtypes"], gen["lanelet_subtypes"])
 
     # Lanelet locations
-    print(f"\n--- Lanelet Locations ---")
+    print("\n--- Lanelet Locations ---")
     print_counter_comparison("location", ref["lanelet_locations"], gen["lanelet_locations"])
 
     # Regulatory element subtypes
-    print(f"\n--- Regulatory Element Subtypes ---")
+    print("\n--- Regulatory Element Subtypes ---")
     print_counter_comparison("subtype", ref["reg_subtypes"], gen["reg_subtypes"])
 
     # TL way subtypes
-    print(f"\n--- Traffic Light Way Subtypes ---")
+    print("\n--- Traffic Light Way Subtypes ---")
     print_counter_comparison("subtype", ref["tl_subtypes"], gen["tl_subtypes"])
 
     # Summary
-    print(f"\n--- Summary ---")
+    print("\n--- Summary ---")
     lanelets_ref = sum(ref["lanelet_subtypes"].values())
     lanelets_gen = sum(gen["lanelet_subtypes"].values())
     print(f"  Total lanelets:  ref={lanelets_ref}  gen={lanelets_gen}  "
@@ -187,8 +187,8 @@ def main():
 
     print(f"  Structural diff: {structural_diff}")
     if structural_diff > 0:
-        print(f"  (lanelet subtype classification differences are expected "
-              f"between converters)")
+        print("  (lanelet subtype classification differences are expected "
+              "between converters)")
 
     sys.exit(0 if structural_diff == 0 else 1)
 

@@ -13,7 +13,7 @@ This applies steer steps of several sizes and records the physical wheel angle e
 with no ROS anywhere in the path, so whatever it finds belongs to CARLA rather than to the
 bridge.
 """
-import carla, math, sys
+import carla
 
 STEPS = [0.1, 0.2, 0.4, 0.8]
 TICKS = 40           # 2.0 s at the production 20 Hz
