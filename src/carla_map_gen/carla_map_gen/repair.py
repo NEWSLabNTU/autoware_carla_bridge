@@ -30,6 +30,7 @@ STEPS = [
     ("turn_direction", False),
     ("joins", False),
     ("right_of_way", False),
+    ("orphan_signals", False),  # after far_traffic_lights and right_of_way: what they leave (scensim #28)
     ("speed_limits", True),
     ("walkways_under_roads", True),
     ("non_driving_lanes", True),
