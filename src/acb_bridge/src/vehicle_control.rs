@@ -2041,7 +2041,14 @@ impl VehicleControlBridge {
     ///
     /// # Arguments
     /// * `stamp` - the frame's CARLA time plus BASE_NS (`SimClock::stamp`)
-    pub fn publish_status(&self, stamp: &builtin_interfaces::msg::Time) -> Result<()> {
+    /// * `faults` - the sensor fault gate (scensim #198), which may hold the `velocity` and
+    ///   `steering` reports back
+    pub fn publish_status(
+        &self,
+        stamp: &builtin_interfaces::msg::Time,
+        faults: &crate::fault_gate::FaultGate,
+    ) -> Result<()> {
+        let at = crate::fault_gate::stamp_ns(stamp);
         let vehicle_guard = self.vehicle.lock().unwrap();
         if let Some(ref vehicle) = *vehicle_guard {
             let ros_timestamp = stamp.clone();
@@ -2103,7 +2110,9 @@ impl VehicleControlBridge {
                 heading_rate,
             };
 
-            self.velocity_pub.publish(&velocity_report)?;
+            if faults.pass("velocity", at) {
+                self.velocity_pub.publish(&velocity_report)?;
+            }
 
             // Publish SteeringReport from the measured wheel angle
             let steering_report = autoware_vehicle_msgs::msg::SteeringReport {
@@ -2127,7 +2136,9 @@ impl VehicleControlBridge {
                 },
             };
 
-            self.steering_pub.publish(&steering_report)?;
+            if faults.pass("steering", at) {
+                self.steering_pub.publish(&steering_report)?;
+            }
 
             // Publish ControlModeReport: AUTONOMOUS, or MANUAL after an accepted takeover
             // (allow_manual:=true; see `ControlMode`)

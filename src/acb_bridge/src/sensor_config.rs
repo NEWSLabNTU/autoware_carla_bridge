@@ -152,7 +152,10 @@ impl SensorDefinition {
 impl VehicleConfig {
     /// Each sensor's CARLA key and the spec id a sensor fault names it by (scensim #198).
     pub fn fault_ids(&self) -> std::collections::HashMap<String, String> {
-        std::collections::HashMap::new()
+        self.sensors
+            .iter()
+            .map(|(key, d)| (key.clone(), d.id.clone().unwrap_or_else(|| key.clone())))
+            .collect()
     }
 
     /// Load configuration from a YAML file

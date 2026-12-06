@@ -14,11 +14,15 @@
 //! `gnss` on the Model 3), and the two reports acb publishes by `velocity` and `steering`.
 //! The gate runs on CARLA's sensor threads: it takes its lock briefly and never waits.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Mutex,
+};
 
 /// The one kind scope B implements.
 pub const SENSOR_DROPOUT: &str = "sensor_dropout";
+/// How long past its end a fault is kept before it is reported done, ns.
+pub const GRACE_NS: i64 = 1_000_000_000;
 /// The reports acb publishes besides its sensors, by the names a fault gives them.
 pub const REPORTS: [&str; 2] = ["velocity", "steering"];
 
@@ -85,7 +89,9 @@ impl FaultGate {
         let ended: Vec<String> = st
             .active
             .iter()
-            .filter(|(_, a)| now_ns > a.end)
+            // a measurement of a frame inside the window may reach its sensor thread after
+            // the next frame does: the fault stays until GRACE_NS past its end
+            .filter(|(_, a)| now_ns > a.end + GRACE_NS)
             .map(|(s, _)| s.clone())
             .collect();
         for sensor in ended {
@@ -178,14 +184,86 @@ impl FaultGate {
     }
 }
 
-/// A ended fault as the `fault_done` topic carries it: one JSON object.
+/// An ended fault as the `fault_done` topic carries it: one JSON object.
 pub fn done_json(done: &Done) -> String {
-    let _ = done;
-    String::from("{}")
+    serde_json::json!({"id": done.id, "sensor": done.sensor, "affected": done.affected}).to_string()
 }
 
 /// A ROS stamp's sim time, ns (BASE_NS included), as the gate compares it.
 pub fn stamp_ns(stamp: &builtin_interfaces::msg::Time) -> i64 {
-    let _ = stamp;
-    0
+    stamp.sec as i64 * 1_000_000_000 + stamp.nanosec as i64
+}
+
+/// The fault service on acb's node (`sim_vehicle_interfaces/srv/Fault`) and the `fault_done`
+/// topic. Requests are answered while the executor spins, which is the main loop's job, between
+/// frames: in lockstep the world does not step while one is answered.
+pub struct FaultService {
+    _service: rclrs::Service<sim_vehicle_interfaces::srv::Fault>,
+    done: rclrs::Publisher<std_msgs::msg::String>,
+    gate: std::sync::Arc<FaultGate>,
+}
+
+impl FaultService {
+    pub const SERVICE_NAME: &'static str = "/scensim/vehicle/fault";
+    pub const DONE_TOPIC: &'static str = "/scensim/vehicle/fault_done";
+
+    pub fn new(node: &rclrs::Node, gate: std::sync::Arc<FaultGate>) -> crate::Result<Self> {
+        use rclrs::IntoPrimitiveOptions;
+        use sim_vehicle_interfaces::srv::fault::{Fault_Request, Fault_Response};
+        let g = gate.clone();
+        let service = node.create_service::<sim_vehicle_interfaces::srv::Fault, _>(
+            Self::SERVICE_NAME,
+            move |req: Fault_Request| {
+                let a = g.request(&req.id, &req.kind, &req.sensor, req.duration_s);
+                if a.applied {
+                    tracing::info!(
+                        "fault {} {} on {} for {} s: from sim {} ns to {} ns (scensim #198)",
+                        req.id,
+                        req.kind,
+                        req.sensor,
+                        req.duration_s,
+                        a.onset_sim_ns,
+                        a.end_sim_ns
+                    );
+                } else {
+                    tracing::warn!("fault {} refused: {} (scensim #198)", req.id, a.reason);
+                }
+                Fault_Response {
+                    applied: a.applied,
+                    reason: a.reason,
+                    onset_sim_ns: a.onset_sim_ns,
+                    end_sim_ns: a.end_sim_ns,
+                }
+            },
+        )?;
+        let done = node.create_publisher::<std_msgs::msg::String>(Self::DONE_TOPIC.reliable())?;
+        tracing::info!(
+            "  Serving: {} (sensor faults; {} when one ends)",
+            Self::SERVICE_NAME,
+            Self::DONE_TOPIC
+        );
+        Ok(Self {
+            _service: service,
+            done,
+            gate,
+        })
+    }
+
+    /// A world frame: the gate's clock, and the faults that ended go out on `fault_done`.
+    pub fn on_frame(&self, now_ns: i64) {
+        self.gate.on_frame(now_ns);
+        for d in self.gate.take_done() {
+            tracing::info!(
+                "fault {} on {} ended: {} measurement(s) dropped (scensim #198)",
+                d.id,
+                d.sensor,
+                d.affected
+            );
+            if let Err(e) = self.done.publish(&std_msgs::msg::String {
+                data: done_json(&d),
+            }) {
+                tracing::error!("fault_done not published: {e:?}");
+            }
+        }
+    }
 }

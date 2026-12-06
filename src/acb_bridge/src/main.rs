@@ -10,6 +10,7 @@ mod conn_probe;
 mod control_trace;
 mod coordinate_conversion;
 mod error;
+mod fault_gate;
 mod gnss_noise;
 mod ground_truth_objects;
 mod log_writer;
@@ -81,11 +82,13 @@ fn bridge_sensor_type(
 /// This iterates over the sensor types (derived from VehicleConfig blueprints)
 /// and creates a SensorBridge for each sensor that was spawned in CARLA.
 /// The bridges handle CARLA sensor callbacks and publish data to ROS topics.
+#[allow(clippy::too_many_arguments)]
 fn create_sensor_bridges(
     node: rclrs::Node,
     carla_vehicle: &CarlaVehicle,
     autoware: &autoware::Autoware,
     clock: SimClock,
+    faults: &std::sync::Arc<fault_gate::FaultGate>,
     vehicle_config: &sensor_config::VehicleConfig,
     gnss_noise: &gnss_noise::GnssNoiseSettings,
     gnss_geo: &map_projector::GnssGeo,
@@ -122,6 +125,7 @@ fn create_sensor_bridges(
             bridge_type,
             autoware,
             clock.clone(),
+            faults.clone(),
             vehicle_config.sensors.get(link_name),
             (gnss_noise, gnss_geo),
         ) {
@@ -1249,6 +1253,10 @@ fn main() -> Result<()> {
     );
     let mut vehicle_config = sensor_config::VehicleConfig::from_file(&params.vehicle_config)?;
     check_spec_hash(&vehicle_config.spec_hash, &params.autoware_spec_hash_file);
+    // Sensor faults (scensim #198): one gate and its service for the node's lifetime, by the
+    // spec's sensor ids (carla_sensors.yaml's id)
+    let faults = std::sync::Arc::new(fault_gate::FaultGate::new(vehicle_config.fault_ids()));
+    let fault_service = fault_gate::FaultService::new(&node, faults.clone())?;
     // The vehicle spec's physics (roadmap 051 K3): put on, or checked on, every hero.
     // carla_physics none under a scenario (verify): the spec's file for this car, to refuse a
     // hero the world server put on it anyway (scensim issue 247, physics_none)
@@ -1594,6 +1602,7 @@ fn main() -> Result<()> {
             &carla_vehicle.lock().unwrap(),
             &autoware,
             sim_clock.clone(),
+            &faults,
             &vehicle_config,
             &params.gnss_noise,
             &params.gnss_geo,
@@ -2093,8 +2102,11 @@ fn main() -> Result<()> {
                 }
             }
 
+            // Sensor faults (scensim #198): the gate's clock, and the faults that ended
+            fault_service.on_frame(fault_gate::stamp_ns(&stamp));
+
             // Publish vehicle status (velocity, steering, control mode)
-            if let Err(e) = vehicle_control.publish_status(&stamp) {
+            if let Err(e) = vehicle_control.publish_status(&stamp, &faults) {
                 tracing::warn!("Failed to publish vehicle status: {e}");
             }
 
