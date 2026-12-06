@@ -18,6 +18,7 @@ mod longitudinal_map;
 mod map_projector;
 mod pedal_lag;
 mod physics_none;
+mod pilot_lockstep;
 mod sensor_config;
 mod sensor_release;
 mod tf_bridge;
@@ -234,6 +235,15 @@ struct BridgeParams {
     pub control_trace_path: String,
     /// Where `apply_trace` writes, empty for off (scensim issue 135).
     pub apply_trace_path: String,
+    /// The world server's tick gate (`host:port`, scensim's `SCENSIM_TICK_GATE`), empty for
+    /// off: with it the pilot runs in lockstep and acb applies the control stamped for each
+    /// frame before it answers the frame (pilot_lockstep, scensim #201).
+    pub tick_gate: String,
+    /// How long, in ms of wall time, acb waits for the pilot's control for a frame in lockstep
+    /// before it counts a miss (below the gate's `tick_gate_timeout_ms`, scensim checks).
+    pub lockstep_control_wait_ms: f64,
+    /// The per-frame lockstep log (JSON lines), empty for none.
+    pub lockstep_log_path: String,
     pub accel_map_path: String,
     pub brake_map_path: String,
     /// The Autoware vehicle package's `spec_hash.yaml` (autoware_sim_vehicle, roadmap 051);
@@ -439,6 +449,22 @@ impl BridgeParams {
             .default(Arc::from(""))
             .mandatory()
             .map_err(|e| BridgeError::Rclrs(e.into()))?;
+        // The pilot in lockstep (scensim #201): the tick gate, acb's wait, its per-frame log.
+        let tick_gate = node
+            .declare_parameter("tick_gate")
+            .default(Arc::from(""))
+            .mandatory()
+            .map_err(|e| BridgeError::Rclrs(e.into()))?;
+        let lockstep_control_wait_ms = node
+            .declare_parameter("lockstep_control_wait_ms")
+            .default(600.0)
+            .mandatory()
+            .map_err(|e| BridgeError::Rclrs(e.into()))?;
+        let lockstep_log_path = node
+            .declare_parameter("lockstep_log_path")
+            .default(Arc::from(""))
+            .mandatory()
+            .map_err(|e| BridgeError::Rclrs(e.into()))?;
         // Where to write per-stage control latency, empty for off. See control_trace.
         let control_trace_path = node
             .declare_parameter("control_trace_path")
@@ -631,6 +657,15 @@ impl BridgeParams {
             control_cmd_timeout_s: control_cmd_timeout_s.get(),
             control_trace_path: control_trace_path_val.to_string(),
             apply_trace_path: apply_trace_path_val.to_string(),
+            tick_gate: {
+                let v: Arc<str> = tick_gate.get();
+                v.to_string()
+            },
+            lockstep_control_wait_ms: lockstep_control_wait_ms.get(),
+            lockstep_log_path: {
+                let v: Arc<str> = lockstep_log_path.get();
+                v.to_string()
+            },
             accel_map_path: accel_map_path_val.to_string(),
             brake_map_path: brake_map_path_val.to_string(),
             autoware_spec_hash_file: {
@@ -681,6 +716,35 @@ fn idle_spin_slice(remaining: Duration, max: Duration) -> Option<Duration> {
 ///
 /// Drains with `SpinOptions::default()`, like the main loop, so a burst is served in one
 /// pass rather than one callback per slice.
+/// The main loop's side of a lockstep frame (pilot_lockstep::Port): the 1 ms spin that runs
+/// the control callback, the synchronous apply, the gate's DONE.
+struct LockstepPort<'a> {
+    executor: &'a mut rclrs::Executor,
+    control: &'a vehicle_control::VehicleControlBridge,
+    session: &'a pilot_lockstep::Session,
+}
+
+impl pilot_lockstep::Port<(std::time::Instant, autoware_control_msgs::msg::Control)>
+    for LockstepPort<'_>
+{
+    fn poll(&mut self) {
+        self.executor
+            .spin(rclrs::SpinOptions::default().timeout(Duration::from_millis(1)));
+    }
+
+    fn apply(
+        &mut self,
+        (received, msg): (std::time::Instant, autoware_control_msgs::msg::Control),
+    ) -> error::Result<()> {
+        self.control
+            .apply_stamped(received, &msg, &self.session.client)
+    }
+
+    fn done(&mut self, frame: u64) -> error::Result<()> {
+        self.session.done(frame)
+    }
+}
+
 fn pump_ros_for(executor: &mut rclrs::Executor, duration: Duration) {
     let deadline = std::time::Instant::now() + duration;
     while let Some(slice) = idle_spin_slice(
@@ -1711,6 +1775,27 @@ fn main() -> Result<()> {
             }
         };
 
+        // The pilot in lockstep (scensim #201): its own client, through which each frame's
+        // control is applied synchronously, and the tick gate, joined on the pilot's first control.
+        let mut lockstep = if params.tick_gate.is_empty() {
+            None
+        } else {
+            let mut sync_client = Client::connect(&params.carla_address, params.carla_port, None)?;
+            sync_client.set_timeout(CLIENT_RPC_TIMEOUT)?;
+            tracing::info!(
+                "Lockstep: the control stamped for each frame is applied before the frame is \
+                 answered on the tick gate {} (waiting up to {:.0} ms; scensim #201)",
+                params.tick_gate,
+                params.lockstep_control_wait_ms
+            );
+            Some(pilot_lockstep::Session::start(
+                &params.tick_gate,
+                sync_client,
+                params.lockstep_control_wait_ms,
+                &params.lockstep_log_path,
+            )?)
+        };
+
         let vehicle_control = vehicle_control::VehicleControlBridge::new(
             node.clone(),
             vehicle_shared.clone(),
@@ -1728,6 +1813,7 @@ fn main() -> Result<()> {
             control_mode.clone(),
             params.control_cmd_timeout_s,
             pedal_lags,
+            lockstep.as_ref().map(|l| l.queue.clone()),
         )?;
         tracing::info!("Vehicle control bridge created");
 
@@ -2119,7 +2205,39 @@ fn main() -> Result<()> {
             if let Err(e) = vehicle_control.drive_manual(&world) {
                 tracing::warn!("Manual driver failed this frame: {e}");
             }
+            let frame_stamp_ns = pilot_lockstep::stamp_ns(&stamp);
             last_frame_stamp = Some(stamp);
+
+            // The pilot in lockstep (scensim #201): this frame's control, applied before the
+            // frame is answered on the tick gate, which holds the next tick until then.
+            if let Some(ls) = lockstep.as_mut() {
+                match ls.joined() {
+                    Ok(true) => {
+                        let queue = ls.queue.clone();
+                        let bound = ls.bound;
+                        let answer = {
+                            let mut port = LockstepPort {
+                                executor: &mut executor,
+                                control: &vehicle_control,
+                                session: &*ls,
+                            };
+                            pilot_lockstep::answer_frame(
+                                &mut port,
+                                &queue,
+                                snapshot.frame() as u64,
+                                frame_stamp_ns,
+                                bound,
+                            )
+                        };
+                        match answer {
+                            Ok(a) => ls.record(&a),
+                            Err(e) => tracing::warn!("Lockstep answer failed this frame: {e}"),
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!("Lockstep: cannot join the tick gate: {e}"),
+                }
+            }
 
             // Rate limiting
             let next_iteration = loop_start + loop_duration;

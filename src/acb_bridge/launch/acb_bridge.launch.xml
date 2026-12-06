@@ -70,6 +70,12 @@
        description="Write per-stage control latency here as CSV; empty disables it"/>
   <arg name="apply_trace_path" default=""
        description="Write when each actuation left, against CARLA's frames, here as CSV (scensim issue 135); empty disables it"/>
+  <arg name="tick_gate" default=""
+       description="The world server's tick gate (host:port): the pilot in lockstep, each frame's stamped control applied before the frame is answered (scensim #201); empty: free-running"/>
+  <arg name="lockstep_control_wait_ms" default="600.0"
+       description="In lockstep, how long acb waits for a frame's control before a pilot_lag miss (below the gate's tick_gate_timeout_ms)"/>
+  <arg name="lockstep_log_path" default=""
+       description="In lockstep, the per-frame log (JSON lines); empty disables it"/>
   <arg name="accel_map_path"
        default="$(find-pkg-share tesla_model3_description)/config/accel_map.csv"
        description="Throttle response table: pedal x speed -> acceleration"/>
@@ -170,6 +176,9 @@
     <param name="map_projector_path" value="$(var map_projector_path)"/>
     <param name="control_trace_path" value="$(var control_trace_path)"/>
     <param name="apply_trace_path" value="$(var apply_trace_path)"/>
+    <param name="tick_gate" value="$(var tick_gate)"/>
+    <param name="lockstep_control_wait_ms" value="$(var lockstep_control_wait_ms)"/>
+    <param name="lockstep_log_path" value="$(var lockstep_log_path)"/>
     <param name="accel_map_path" value="$(var accel_map_path)"/>
     <param name="brake_map_path" value="$(var brake_map_path)"/>
     <param name="allow_manual" value="$(var allow_manual)"/>

@@ -1028,7 +1028,26 @@ pub struct VehicleControlBridge {
     /// spins the executor, so a command is stamped with the frame it arrived in and the
     /// watchdog compares like with like.
     frame_time: Arc<Mutex<f64>>,
+    /// apply_control_command with this bridge's settings: the main loop applies a lockstep
+    /// frame's control through it (scensim #201)
+    applier: Applier,
 }
+
+/// Controls by the stamp of the frame they answer, with the instant each arrived.
+pub type LockstepQueue =
+    crate::pilot_lockstep::ControlQueue<(std::time::Instant, autoware_control_msgs::msg::Control)>;
+
+/// apply_control_command with the bridge's settings bound: the arrival instant, the command,
+/// and the client a lockstep apply goes through synchronously (None: LibCarla's async apply).
+type Applier = Arc<
+    dyn Fn(
+            std::time::Instant,
+            &autoware_control_msgs::msg::Control,
+            Option<&Mutex<carla::client::Client>>,
+        ) -> Result<()>
+        + Send
+        + Sync,
+>;
 
 impl VehicleControlBridge {
     /// Create a new vehicle control bridge
@@ -1052,6 +1071,7 @@ impl VehicleControlBridge {
         mode: Arc<ControlMode>,
         control_cmd_timeout_s: f64,
         pedal_lags: crate::pedal_lag::Lags,
+        lockstep: Option<Arc<Mutex<LockstepQueue>>>,
     ) -> Result<Self> {
         let steer_geometry = Self::read_steer_geometry(&vehicle);
         // A new vehicle session starts under Autoware, whatever the last one ended in.
@@ -1113,6 +1133,31 @@ impl VehicleControlBridge {
         let frame_time_for_control = frame_time.clone();
         let vehicle_for_recovery = vehicle.clone();
         let state_for_recovery = state.clone();
+        let applier: Applier = Arc::new(
+            move |received: std::time::Instant,
+                  msg: &autoware_control_msgs::msg::Control,
+                  sync: Option<&Mutex<carla::client::Client>>| {
+                Self::apply_control_command(
+                    &vehicle_for_control,
+                    &state_for_control,
+                    &geometry_for_control,
+                    trim,
+                    compensate_steering_curve,
+                    &steer_dynamics,
+                    calibration.as_ref(),
+                    trace.as_deref(),
+                    &stall_for_control,
+                    &pedal_lag,
+                    &first_gear,
+                    received,
+                    crate::utils::ros_time_now_secs(&node_for_clock),
+                    msg,
+                    sync,
+                )
+            },
+        );
+        let applier_for_control = applier.clone();
+        let lockstep_for_control = lockstep.clone();
         let control_sub = Arc::new(node.create_subscription(
             "/control/command/control_cmd".reliable(),
             move |msg: autoware_control_msgs::msg::Control| {
@@ -1141,22 +1186,13 @@ impl VehicleControlBridge {
                     }
                     Self::apply_lights(&vehicle_for_recovery, &state_for_recovery);
                 }
-                if let Err(e) = Self::apply_control_command(
-                    &vehicle_for_control,
-                    &state_for_control,
-                    &geometry_for_control,
-                    trim,
-                    compensate_steering_curve,
-                    &steer_dynamics,
-                    calibration.as_ref(),
-                    trace.as_deref(),
-                    &stall_for_control,
-                    &pedal_lag,
-                    &first_gear,
-                    received,
-                    crate::utils::ros_time_now_secs(&node_for_clock),
-                    &msg,
-                ) {
+                // In lockstep the main loop applies it on the frame its stamp names.
+                if let Some(q) = &lockstep_for_control {
+                    let stamp = crate::pilot_lockstep::stamp_ns(&msg.stamp);
+                    q.lock().unwrap().push(stamp, (received, msg));
+                    return;
+                }
+                if let Err(e) = applier_for_control(received, &msg, None) {
                     tracing::error!("Failed to apply control command: {}", e);
                 }
             },
@@ -1335,6 +1371,7 @@ impl VehicleControlBridge {
         tracing::info!("  Publishing: /vehicle/status/actuation_status");
 
         Ok(Self {
+            applier,
             velocity_pub,
             steering_pub,
             control_mode_pub,
@@ -1530,6 +1567,7 @@ impl VehicleControlBridge {
         received: std::time::Instant,
         now_sim_s: f64,
         cmd: &autoware_control_msgs::msg::Control,
+        sync: Option<&Mutex<carla::client::Client>>,
     ) -> Result<()> {
         let accel = cmd.longitudinal.acceleration;
 
@@ -1644,7 +1682,7 @@ impl VehicleControlBridge {
                 // idle-creeps at zero throttle, and an emergency stop that creeps is not one.
                 control.hand_brake = speed < 0.1;
                 let sent_at = crate::apply_trace::mono_ns();
-                v.apply_control(&control)?;
+                Self::send_control(v, &control, sync)?;
                 crate::apply_trace::applied(sent_at, Some(&control));
                 return Ok(());
             }
@@ -1745,7 +1783,7 @@ impl VehicleControlBridge {
             // the RPC that delivers it. Recorded rather than inferred -- see control_trace.
             let converted = std::time::Instant::now();
             let sent_at = crate::apply_trace::mono_ns();
-            v.apply_control(&control)?;
+            Self::send_control(v, &control, sync)?;
             crate::apply_trace::applied(sent_at, Some(&control));
 
             // Did that command actually do anything? Everything needed to answer is in
@@ -2017,6 +2055,46 @@ impl VehicleControlBridge {
     /// Tell the command path which frame is being processed. Called by the main loop with
     /// the frame's stamp *before* it spins the executor, so every command drained in that
     /// spin is stamped with this frame (docs/issues/024).
+    /// LibCarla's async apply, or, in lockstep, a synchronous batch through `sync`, so the
+    /// server holds the control when this returns (scensim #201).
+    fn send_control(
+        v: &Vehicle,
+        control: &carla::rpc::VehicleControl,
+        sync: Option<&Mutex<carla::client::Client>>,
+    ) -> Result<()> {
+        match sync {
+            None => v.apply_control(control)?,
+            Some(client) => {
+                // VehicleControl is a plain C++ struct without Clone: copied field by field
+                let copy = VehicleControl {
+                    throttle: control.throttle,
+                    steer: control.steer,
+                    brake: control.brake,
+                    hand_brake: control.hand_brake,
+                    reverse: control.reverse,
+                    manual_gear_shift: control.manual_gear_shift,
+                    gear: control.gear,
+                };
+                let cmd = carla::rpc::Command::apply_vehicle_control(v.id(), copy);
+                client.lock().unwrap().apply_batch_sync(vec![cmd], false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies a queued control synchronously through `client` (the lockstep frame's answer).
+    pub fn apply_stamped(
+        &self,
+        received: std::time::Instant,
+        msg: &autoware_control_msgs::msg::Control,
+        client: &Mutex<carla::client::Client>,
+    ) -> Result<()> {
+        if self.mode.is_manual() {
+            return Ok(());
+        }
+        (self.applier)(received, msg, Some(client))
+    }
+
     pub fn set_frame_time(&self, stamp: &builtin_interfaces::msg::Time) {
         *self.frame_time.lock().unwrap() = stamp.sec as f64 + stamp.nanosec as f64 * 1e-9;
     }
