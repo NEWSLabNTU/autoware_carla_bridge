@@ -6,6 +6,7 @@ pub mod clock;
 pub mod conn_probe;
 pub mod coordinate_conversion;
 pub mod error;
+pub mod fault_gate;
 pub mod gnss_noise;
 pub mod map_projector;
 pub mod sensor_config;
