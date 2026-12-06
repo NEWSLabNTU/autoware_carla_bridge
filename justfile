@@ -185,7 +185,7 @@ test:
     cargo nextest run --no-tests pass --no-fail-fast
     # just build's job count (scensim issue 121)
     PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q -p no:cacheprovider \
-        scripts/test_build_jobs.py scripts/test_lint_rule.py
+        scripts/test_build_jobs.py scripts/test_lint_rule.py scripts/test_web_host.py
 
 # Run CI checks: build, check (format, clippy, ruff F), and tests
 ci: build check test
@@ -263,7 +263,7 @@ sim *args:
     # composable whose constructor blocks holds up the rest of its container, and the stack
     # never finished loading its perception (2026-10-24: 9 pointcloud_container composables
     # pending for good, a map-less obstacle stopping the car at the first corner).
-    exec play_launch launch --web-addr 0.0.0.0:8080 \
+    exec play_launch launch --web-addr ${SCENSIM_WEB_HOST:-127.0.0.1}:8080 \
         --container-mode isolated --composable-respawn on-crash \
         -c "{{project}}/config/play_launch.yaml" \
         acb_demo_launch single_vehicle_autoware.launch.xml \
@@ -281,7 +281,7 @@ autoware *args:
     set -e
     map_name=$(just _map "$@")
     source "{{project}}/install/setup.bash"
-    exec play_launch launch --web-addr 0.0.0.0:8080 \
+    exec play_launch launch --web-addr ${SCENSIM_WEB_HOST:-127.0.0.1}:8080 \
         --container-mode isolated --composable-respawn on-crash \
         acb_launch carla_simulator.launch.xml \
         map_path:="{{project}}/data/carla-autoware-bridge/$map_name" \
@@ -355,7 +355,7 @@ bridge:
     #!/usr/bin/env bash
     set -e
     source "{{project}}/install/setup.bash"
-    exec play_launch launch --web-addr 0.0.0.0:8080 \
+    exec play_launch launch --web-addr ${SCENSIM_WEB_HOST:-127.0.0.1}:8080 \
         acb_bridge acb_bridge.launch.xml \
         carla_port:={{carla_port}}
 
@@ -366,7 +366,7 @@ scenario *args:
     set -e
     map_name=$(just _map "$@")
     source "{{project}}/install/setup.bash"
-    exec play_launch launch --web-addr 0.0.0.0:8080 \
+    exec play_launch launch --web-addr ${SCENSIM_WEB_HOST:-127.0.0.1}:8080 \
         acb_scenario single_vehicle_scenario.launch.xml \
         carla_port:={{carla_port}} \
         map_name:="$map_name"
