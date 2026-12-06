@@ -314,7 +314,9 @@ ends the stack (see [Time and episodes](#time-and-episodes)). Load it first with
 `scripts/carla_load_town.py --town <town>`, or use `just sim`.
 
 Project settings are `name:=value` arguments; host settings (`CARLA_PORT`, `CARLA_DIR`,
-`DISPLAY`, `AUTOWARE_DATA_PATH`, `AUTOWARE_SETUP`) come from the environment or `.env`.
+`DISPLAY`, `AUTOWARE_DATA_PATH`, `AUTOWARE_SETUP`, `SCENSIM_WEB_HOST`) come from the environment or `.env`.
+The play_launch web UI (port 8080) listens on 127.0.0.1; `SCENSIM_WEB_HOST=<address>` opens it
+to the network. It has no authentication: open it only on a trusted, isolated network (scensim #179).
 
 ```bash
 just carla-start [map:=Town01] [quality:=epic|low] [render:=offscreen|window] [extra_args:="..."]
