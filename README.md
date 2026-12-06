@@ -238,6 +238,25 @@ The traffic light camera (`camera6`) is not spawned while traffic lights are fus
 (`traffic_light_fusion_only:=true`, the default); signals then come from CARLA's lights over
 V2X (`/perception/traffic_light_recognition/external/traffic_signals`).
 
+### Sensor faults
+
+A scenario can make a sensor fail for a while (scensim's `scensim.fault`, scensim
+`docs/design/sensor-faults.md`). scensim's vehicle agent calls `/scensim/vehicle/fault`
+(`sim_vehicle_interfaces/srv/Fault`, from `autoware_sim_vehicle`) with a fault id, the kind
+(`sensor_dropout`, the only one), a sensor and a duration in sim seconds. The sensor is named
+by the spec's id (`id` in `carla_sensors.yaml`: `top`, `camera6`, `imu`, `gnss` on the
+Model 3), or `velocity` or `steering` for the two status reports.
+
+Asked for while the latest world frame is at sim time t, the fault drops the sensor's
+messages stamped in (t, t + duration]: in lockstep the world does not step while the call is
+answered, so the same frames on every repeat (30 of the lidar's for 1.5 s at 20 Hz). The
+answer gives t and t + duration. One second after the end, the fault goes out on
+`/scensim/vehicle/fault_done` as one JSON object, `{"id", "sensor", "affected"}`, the count
+of messages it dropped. A fault is refused, with the reason in the answer, for another kind,
+a duration that is not positive and finite, a sensor the car does not have (the reason lists
+them), a sensor already faulted, the ECU's sensors (`ecu.*`: CARLA's physics drives the car,
+not `sim_vehicle_ecu`), and before the first frame.
+
 ## Vehicle Interface
 
 | Direction | Topic                                     | Type                        |
@@ -250,6 +269,7 @@ V2X (`/perception/traffic_light_recognition/external/traffic_signals`).
 | Control   | `/control/command/control_cmd`            | Control (subscribed)        |
 | Control   | `/control/command/gear_cmd`, `turn_indicators_cmd`, `hazard_lights_cmd`, `emergency_cmd` | (subscribed) |
 | Control   | `/control/control_mode_request`           | service                     |
+| Simulation | `/scensim/vehicle/fault`, `/scensim/vehicle/fault_done` | service, String (JSON): sensor faults (above) |
 
 `acb_bridge` brakes the car to a stop when `control_cmd` is older than
 `control_cmd_timeout_s` (1 s of simulation time), since CARLA would otherwise hold the last
