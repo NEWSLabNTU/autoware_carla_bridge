@@ -62,44 +62,118 @@ struct Active {
 impl FaultGate {
     /// `ids`: each sensor's CARLA key and its spec id.
     pub fn new(ids: HashMap<String, String>) -> Self {
-        let _ = ids;
         FaultGate {
-            ids: HashMap::new(),
+            ids,
             state: Mutex::new(State::default()),
         }
     }
 
     /// The sensors and reports a fault may name, sorted.
     pub fn known(&self) -> Vec<String> {
-        Vec::new()
+        let mut out: Vec<String> = self.ids.values().cloned().collect();
+        out.extend(REPORTS.iter().map(|r| r.to_string()));
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// A world frame at sim time `now_ns` (BASE_NS included): faults that ended before it
     /// move to `take_done`.
     pub fn on_frame(&self, now_ns: i64) {
-        let _ = now_ns;
+        let mut st = self.lock();
+        st.now_ns = Some(now_ns);
+        let ended: Vec<String> = st
+            .active
+            .iter()
+            .filter(|(_, a)| now_ns > a.end)
+            .map(|(s, _)| s.clone())
+            .collect();
+        for sensor in ended {
+            if let Some(a) = st.active.remove(&sensor) {
+                st.done.push(Done {
+                    id: a.id,
+                    sensor,
+                    affected: a.affected,
+                });
+            }
+        }
     }
 
     /// A fault request (Fault.srv).
     pub fn request(&self, id: &str, kind: &str, sensor: &str, duration_s: f64) -> Answer {
-        let _ = (id, kind, sensor, duration_s);
-        Answer {
+        let refuse = |reason: String| Answer {
             applied: false,
-            reason: String::new(),
+            reason,
             onset_sim_ns: 0,
             end_sim_ns: 0,
+        };
+        if kind != SENSOR_DROPOUT {
+            return refuse(format!(
+                "fault kind {kind:?}: acb implements {SENSOR_DROPOUT} only"
+            ));
+        }
+        if !(duration_s.is_finite() && duration_s > 0.0) {
+            return refuse(format!(
+                "duration {duration_s} s: a positive, finite sim time"
+            ));
+        }
+        if sensor.starts_with("ecu.") {
+            return refuse(format!(
+                "{sensor}: the ECU does not drive the car on CARLA (CARLA's physics does)"
+            ));
+        }
+        if !self.known().iter().any(|k| k == sensor) {
+            return refuse(format!(
+                "no sensor {sensor:?} on this car; its sensors and reports: {}",
+                self.known().join(", ")
+            ));
+        }
+        let mut st = self.lock();
+        let Some(now) = st.now_ns else {
+            return refuse("no world frame yet".into());
+        };
+        if let Some(a) = st.active.get(sensor) {
+            return refuse(format!("{sensor} is already faulted (fault {})", a.id));
+        }
+        let end = now + crate::clock::nanos(duration_s);
+        st.active.insert(
+            sensor.to_string(),
+            Active {
+                id: id.to_string(),
+                onset: now,
+                end,
+                affected: 0,
+            },
+        );
+        Answer {
+            applied: true,
+            reason: String::new(),
+            onset_sim_ns: now,
+            end_sim_ns: end,
         }
     }
 
     /// Whether the measurement of `key` (a CARLA key, or a report's name) stamped `stamp_ns`
     /// goes out; a dropped one is counted against its fault.
     pub fn pass(&self, key: &str, stamp_ns: i64) -> bool {
-        let _ = (key, stamp_ns);
-        true
+        let sensor = self.ids.get(key).map(String::as_str).unwrap_or(key);
+        let mut st = self.lock();
+        match st.active.get_mut(sensor) {
+            Some(a) if stamp_ns > a.onset && stamp_ns <= a.end => {
+                a.affected += 1;
+                false
+            }
+            _ => true,
+        }
     }
 
     /// The faults that have ended since the last call.
     pub fn take_done(&self) -> Vec<Done> {
-        Vec::new()
+        std::mem::take(&mut self.lock().done)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        // a sensor thread that panicked holding it leaves the state as it was: keep going
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
