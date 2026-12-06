@@ -126,12 +126,15 @@ pub struct SensorBridge {
 }
 
 impl SensorBridge {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         node: rclrs::Node,
         actor: Sensor,
         bridge_type: BridgeType,
         autoware: &Autoware,
         clock: crate::clock::SimClock,
+        // sensor faults (scensim #198): every measurement asks the gate first
+        faults: Arc<crate::fault_gate::FaultGate>,
         definition: Option<&crate::sensor_config::SensorDefinition>,
         // the receiver's error and the map's projector (a GNSS sensor's)
         (gnss_noise, gnss_geo): (
@@ -151,7 +154,14 @@ impl SensorBridge {
 
         match sensor_type {
             SensorType::CameraRgb => {
-                register_camera_rgb(node.clone(), &actor, key_list, &sensor_name, clock.clone())?;
+                register_camera_rgb(
+                    node.clone(),
+                    &actor,
+                    key_list,
+                    &sensor_name,
+                    clock.clone(),
+                    faults.clone(),
+                )?;
             }
             SensorType::LidarRayCast => {
                 register_lidar_raycast(
@@ -160,6 +170,7 @@ impl SensorBridge {
                     key_list,
                     &sensor_name,
                     clock.clone(),
+                    faults.clone(),
                     beams.ok_or(BridgeError::CarlaIssue("a lidar without its definition"))?,
                 )?;
             }
@@ -179,12 +190,20 @@ impl SensorBridge {
                     key_list,
                     &sensor_name,
                     clock.clone(),
+                    faults.clone(),
                     beams.ok_or(BridgeError::CarlaIssue("a lidar without its definition"))?,
                     reflectance,
                 )?;
             }
             SensorType::Imu => {
-                register_imu(node.clone(), &actor, key_list, &sensor_name, clock.clone())?;
+                register_imu(
+                    node.clone(),
+                    &actor,
+                    key_list,
+                    &sensor_name,
+                    clock.clone(),
+                    faults.clone(),
+                )?;
             }
             SensorType::Gnss => {
                 register_gnss(
@@ -193,6 +212,7 @@ impl SensorBridge {
                     key_list,
                     &sensor_name,
                     clock.clone(),
+                    faults.clone(),
                     gnss_noise,
                     gnss_geo,
                 )?;
@@ -239,7 +259,9 @@ fn register_camera_rgb(
     key_list: Option<Vec<String>>,
     frame_id: &str,
     clock: crate::clock::SimClock,
+    faults: Arc<crate::fault_gate::FaultGate>,
 ) -> Result<()> {
+    let fault_key = frame_id.to_string();
     let key_list = key_list.ok_or(BridgeError::CarlaIssue("No sensor exists"))?;
     let raw_topic = key_list[0].clone();
     let info_topic = key_list[1].clone();
@@ -296,6 +318,13 @@ fn register_camera_rgb(
 
     // Setup CARLA listener
     actor.listen(move |data| {
+        // a sensor fault (scensim #198): the measurement goes out only if the gate lets it
+        if !faults.pass(
+            &fault_key,
+            crate::fault_gate::stamp_ns(&clock.stamp(data.timestamp())),
+        ) {
+            return;
+        }
         // The CARLA frame time of the measurement, plus BASE_NS: the same value
         // as that frame's `/clock`.
         let header = std_msgs::msg::Header {
@@ -327,8 +356,10 @@ fn register_lidar_raycast(
     key_list: Option<Vec<String>>,
     frame_id: &str,
     clock: crate::clock::SimClock,
+    faults: Arc<crate::fault_gate::FaultGate>,
     beams: Beams,
 ) -> Result<()> {
+    let fault_key = frame_id.to_string();
     let key_list = key_list.ok_or(BridgeError::CarlaIssue("No sensor exists"))?;
     let topic = key_list[0].clone();
 
@@ -340,6 +371,13 @@ fn register_lidar_raycast(
     let frame_id = frame_id.to_string();
 
     actor.listen(move |data| {
+        // a sensor fault (scensim #198): the measurement goes out only if the gate lets it
+        if !faults.pass(
+            &fault_key,
+            crate::fault_gate::stamp_ns(&clock.stamp(data.timestamp())),
+        ) {
+            return;
+        }
         // The CARLA frame time of the measurement, plus BASE_NS: the same value
         // as that frame's `/clock`.
         let header = std_msgs::msg::Header {
@@ -359,15 +397,18 @@ fn register_lidar_raycast(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn register_lidar_raycast_semantic(
     node: Arc<rclrs::Node>,
     actor: &Sensor,
     key_list: Option<Vec<String>>,
     frame_id: &str,
     clock: crate::clock::SimClock,
+    faults: Arc<crate::fault_gate::FaultGate>,
     beams: Beams,
     reflectance: Reflectance,
 ) -> Result<()> {
+    let fault_key = frame_id.to_string();
     let key_list = key_list.ok_or(BridgeError::CarlaIssue("No sensor exists"))?;
     let topic = key_list[0].clone();
 
@@ -379,6 +420,13 @@ fn register_lidar_raycast_semantic(
     let frame_id = frame_id.to_string();
 
     actor.listen(move |data| {
+        // a sensor fault (scensim #198): the measurement goes out only if the gate lets it
+        if !faults.pass(
+            &fault_key,
+            crate::fault_gate::stamp_ns(&clock.stamp(data.timestamp())),
+        ) {
+            return;
+        }
         // The CARLA frame time of the measurement, plus BASE_NS: the same value
         // as that frame's `/clock`.
         let header = std_msgs::msg::Header {
@@ -405,7 +453,9 @@ fn register_imu(
     key_list: Option<Vec<String>>,
     frame_id: &str,
     clock: crate::clock::SimClock,
+    faults: Arc<crate::fault_gate::FaultGate>,
 ) -> Result<()> {
+    let fault_key = frame_id.to_string();
     let key_list = key_list.ok_or(BridgeError::CarlaIssue("No sensor exists"))?;
     let topic = key_list[0].clone();
 
@@ -415,6 +465,13 @@ fn register_imu(
     let frame_id = frame_id.to_string();
 
     actor.listen(move |data| {
+        // a sensor fault (scensim #198): the measurement goes out only if the gate lets it
+        if !faults.pass(
+            &fault_key,
+            crate::fault_gate::stamp_ns(&clock.stamp(data.timestamp())),
+        ) {
+            return;
+        }
         // The CARLA frame time of the measurement, plus BASE_NS: the same value
         // as that frame's `/clock`.
         let header = std_msgs::msg::Header {
@@ -437,15 +494,18 @@ fn register_imu(
 /// The receiver's orientation (GnssInsOrientationStamped), where the kit's gnss_poser reads it.
 pub const INS_TOPIC: &str = "/autoware_orientation";
 
+#[allow(clippy::too_many_arguments)]
 fn register_gnss(
     node: Arc<rclrs::Node>,
     actor: &Sensor,
     key_list: Option<Vec<String>>,
     frame_id: &str,
     clock: crate::clock::SimClock,
+    faults: Arc<crate::fault_gate::FaultGate>,
     gnss_noise: &crate::gnss_noise::GnssNoiseSettings,
     gnss_geo: &crate::map_projector::GnssGeo,
 ) -> Result<()> {
+    let fault_key = frame_id.to_string();
     let key_list = key_list.ok_or(BridgeError::CarlaIssue("No sensor exists"))?;
     let geo = gnss_geo.clone();
     let topic = key_list[0].clone();
@@ -465,6 +525,13 @@ fn register_gnss(
     let frame_id = frame_id.to_string();
 
     actor.listen(move |data| {
+        // a sensor fault (scensim #198): the measurement goes out only if the gate lets it
+        if !faults.pass(
+            &fault_key,
+            crate::fault_gate::stamp_ns(&clock.stamp(data.timestamp())),
+        ) {
+            return;
+        }
         // The CARLA frame time of the measurement, plus BASE_NS: the same value
         // as that frame's `/clock`.
         let header = std_msgs::msg::Header {

@@ -51,6 +51,8 @@ autoware_vehicle_msgs = "*"
 autoware_sensing_msgs = "*"
 tier4_vehicle_msgs = "*"
 tier4_control_msgs = "*"
+# the sensor fault service (scensim #198), from deps/autoware_sim_vehicle
+sim_vehicle_interfaces = "*"
 
 # CARLA and utilities
 # Using local carla-rust for latest APIs and multi-version support

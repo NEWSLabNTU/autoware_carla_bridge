@@ -28,7 +28,7 @@ fn a_dropout_drops_exactly_its_window_at_20_hz() {
     assert!(a.applied, "{}", a.reason);
     assert_eq!((a.onset_sim_ns, a.end_sim_ns), (t, t + 1_500_000_000));
     let mut dropped = 0;
-    for k in 0..=40 {
+    for k in 0..=60 {
         let stamp = t + k * FRAME;
         g.on_frame(stamp);
         let pass_top = g.pass("top", stamp);
@@ -91,20 +91,36 @@ fn the_ecus_sensors_are_refused_on_carla() {
     g.on_frame(BASE);
     let a = g.request("f", "sensor_dropout", "ecu.wheel_speed.fl", 1.0);
     assert!(!a.applied);
-    assert!(a.reason.contains("does not drive the car on CARLA"), "{}", a.reason);
+    assert!(
+        a.reason.contains("does not drive the car on CARLA"),
+        "{}",
+        a.reason
+    );
 }
 
 #[test]
 fn a_bad_kind_duration_or_no_frame_yet_is_refused() {
     let g = gate();
     let a = g.request("f", "sensor_dropout", "top", 1.0);
-    assert!(!a.applied && a.reason.contains("no world frame yet"), "{}", a.reason);
+    assert!(
+        !a.applied && a.reason.contains("no world frame yet"),
+        "{}",
+        a.reason
+    );
     g.on_frame(BASE);
     let k = g.request("f", "sensor_freeze", "top", 1.0);
-    assert!(!k.applied && k.reason.contains("sensor_dropout"), "{}", k.reason);
+    assert!(
+        !k.applied && k.reason.contains("sensor_dropout"),
+        "{}",
+        k.reason
+    );
     for d in [0.0, -1.0, f64::NAN, f64::INFINITY] {
         let a = g.request("f", "sensor_dropout", "top", d);
-        assert!(!a.applied && a.reason.contains("duration"), "{d}: {}", a.reason);
+        assert!(
+            !a.applied && a.reason.contains("duration"),
+            "{d}: {}",
+            a.reason
+        );
     }
 }
 
@@ -126,7 +142,7 @@ fn concurrent_sensor_threads_count_every_drop_once() {
     for t in threads {
         t.join().unwrap();
     }
-    g.on_frame(BASE + 11_000_000_000);
+    g.on_frame(BASE + 12_000_000_000);
     assert_eq!(g.take_done()[0].affected, 200);
 }
 
