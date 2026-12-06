@@ -584,6 +584,20 @@ fn engage_first_gear(gear: i32, speed: f64, throttle: f32, reverse: bool) -> boo
     gear == 0 && !reverse && throttle > 0.0 && speed >= crate::longitudinal_map::STANDSTILL_MPS
 }
 
+/// `engage_first_gear` once per vehicle session: only until CARLA has reported the car in a
+/// gear. A gear change passes through neutral (gear 0) for the gearbox's switch time, and
+/// first gear at speed then would be a downshift to first, not a start.
+#[derive(Debug, Default)]
+struct FirstGear {
+    seen_in_gear: bool,
+}
+
+impl FirstGear {
+    fn engage(&mut self, gear: i32, speed: f64, throttle: f32, reverse: bool) -> bool {
+        engage_first_gear(gear, speed, throttle, reverse)
+    }
+}
+
 /// What `StallWatch` decided to say, if anything.
 #[derive(Debug, PartialEq)]
 enum StallEvent {
@@ -2229,6 +2243,19 @@ impl VehicleControlBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // scensim #201: CARLA's gearbox reports gear 0 while it shifts; at speed that is not a
+    // start, and first gear there would be a downshift.
+    #[test]
+    fn first_gear_only_before_the_car_was_seen_in_gear() {
+        let mut f = FirstGear::default();
+        assert!(f.engage(0, 8.41, 0.4, false), "the velocity start");
+        assert!(!f.engage(1, 8.45, 0.4, false));
+        assert!(!f.engage(0, 15.0, 0.4, false), "mid-shift from 1 to 2");
+        let mut g = FirstGear::default();
+        assert!(!g.engage(1, 0.5, 0.4, false), "started from rest, in gear");
+        assert!(!g.engage(0, 9.0, 0.4, false), "a later shift");
+    }
 
     // scensim #201, repeat 8 of the #176 rerun: 8.41 m/s at NPC start, gear 0, throttle
     // 0.03 to 0.11, and CARLA's gearbox never left gear 0.
