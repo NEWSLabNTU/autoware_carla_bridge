@@ -594,7 +594,10 @@ struct FirstGear {
 
 impl FirstGear {
     fn engage(&mut self, gear: i32, speed: f64, throttle: f32, reverse: bool) -> bool {
-        engage_first_gear(gear, speed, throttle, reverse)
+        if gear != 0 {
+            self.seen_in_gear = true;
+        }
+        !self.seen_in_gear && engage_first_gear(gear, speed, throttle, reverse)
     }
 }
 
@@ -1090,6 +1093,8 @@ impl VehicleControlBridge {
         let stall_for_control = stall.clone();
         // What CARLA's model lacks between pedal and wheel (roadmap 051 K3); off: none.
         let pedal_lag = Mutex::new(crate::pedal_lag::PedalLag::new(pedal_lags));
+        // scensim #201: first gear at a velocity start, once per vehicle session.
+        let first_gear = Mutex::new(FirstGear::default());
         // Trim on the steering command, applied to the normalized value sent to CARLA.
         // 1.0 sends exactly what the Ackermann inverse asks for, which is right for the
         // blueprints measured so far (docs/issues/006). It exists because that inverse is
@@ -1147,6 +1152,7 @@ impl VehicleControlBridge {
                     trace.as_deref(),
                     &stall_for_control,
                     &pedal_lag,
+                    &first_gear,
                     received,
                     crate::utils::ros_time_now_secs(&node_for_clock),
                     &msg,
@@ -1520,6 +1526,7 @@ impl VehicleControlBridge {
         trace: Option<&crate::control_trace::ControlTrace>,
         stall: &Mutex<StallWatch>,
         pedal_lag: &Mutex<crate::pedal_lag::PedalLag>,
+        first_gear: &Mutex<FirstGear>,
         received: std::time::Instant,
         now_sim_s: f64,
         cmd: &autoware_control_msgs::msg::Control,
@@ -1714,10 +1721,15 @@ impl VehicleControlBridge {
 
             // scensim #201: a car started at a velocity is in gear 0, and CARLA's gearbox may
             // leave it there under a light throttle. Select first for this command; the next
-            // one hands the gearbox back, in gear. The gear is read from the actor's state,
-            // not by RPC.
+            // one hands the gearbox back, in gear. Only until the car was seen in a gear: a
+            // shift passes through gear 0 too. The gear is read from the actor's state, not
+            // by RPC.
             let gear = v.control().map(|c| c.gear).unwrap_or(1);
-            if engage_first_gear(gear, speed, control.throttle, control.reverse) {
+            if first_gear
+                .lock()
+                .unwrap()
+                .engage(gear, speed, control.throttle, control.reverse)
+            {
                 control.manual_gear_shift = true;
                 control.gear = 1;
                 if !FIRST_GEAR_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
