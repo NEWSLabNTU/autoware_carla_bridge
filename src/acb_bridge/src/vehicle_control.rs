@@ -573,6 +573,16 @@ fn hold_with_handbrake(is_park: bool, cmd_velocity: f64, cmd_accel: f64, speed: 
         || (cmd_velocity.abs() <= 0.01 && cmd_accel <= 0.01 && speed < HANDBRAKE_ENGAGE_SPEED_MPS)
 }
 
+/// scensim #201: whether this command must put a car moving forward in neutral into first
+/// gear itself. A car started at a velocity (the world server's start-speed batch) arrives
+/// in gear 0, and CARLA's automatic gearbox may never engage it under a light throttle: the
+/// car coasts. `gear` is the gear CARLA reports for the car. From rest it is left to the
+/// gearbox, as before.
+fn engage_first_gear(gear: i32, speed: f64, throttle: f32, reverse: bool) -> bool {
+    let _ = (gear, speed, throttle, reverse);
+    false
+}
+
 /// What `StallWatch` decided to say, if anything.
 #[derive(Debug, PartialEq)]
 enum StallEvent {
@@ -2201,6 +2211,31 @@ impl VehicleControlBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // scensim #201, repeat 8 of the #176 rerun: 8.41 m/s at NPC start, gear 0, throttle
+    // 0.03 to 0.11, and CARLA's gearbox never left gear 0.
+    #[test]
+    fn a_car_started_at_a_velocity_in_neutral_is_put_in_first() {
+        assert!(engage_first_gear(0, 8.41, 0.032, false));
+        assert!(engage_first_gear(0, 8.41, 0.416, false));
+    }
+
+    #[test]
+    fn a_car_in_gear_or_at_rest_is_left_to_the_gearbox() {
+        assert!(!engage_first_gear(1, 8.41, 0.1, false), "already in gear");
+        assert!(!engage_first_gear(3, 20.0, 0.5, false), "already in gear");
+        assert!(
+            !engage_first_gear(0, 0.0, 0.4, false),
+            "from rest: unchanged, the gearbox engages"
+        );
+        assert!(!engage_first_gear(0, 0.05, 0.4, false), "below standstill");
+    }
+
+    #[test]
+    fn no_throttle_or_reverse_engages_nothing() {
+        assert!(!engage_first_gear(0, 8.41, 0.0, false), "coasting or braking");
+        assert!(!engage_first_gear(0, 8.41, 0.3, true), "reverse is CARLA's own");
+    }
 
     #[test]
     fn watchdog_stop_releases_the_throttle_and_brakes() {
