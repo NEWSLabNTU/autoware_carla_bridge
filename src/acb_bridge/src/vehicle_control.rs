@@ -541,6 +541,8 @@ const HANDBRAKE_ENGAGE_SPEED_MPS: f64 = 0.1;
 
 /// Logged once per process: stop commands left unapplied before the first motion command.
 static PRE_MOTION_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Once per run: acb selected first gear for a car moving in gear 0 (scensim #201).
+static FIRST_GEAR_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether a command asks the vehicle to move: a speed either way, or a positive acceleration.
 fn asks_for_motion(cmd_velocity: f64, cmd_accel: f64) -> bool {
@@ -579,8 +581,7 @@ fn hold_with_handbrake(is_park: bool, cmd_velocity: f64, cmd_accel: f64, speed: 
 /// car coasts. `gear` is the gear CARLA reports for the car. From rest it is left to the
 /// gearbox, as before.
 fn engage_first_gear(gear: i32, speed: f64, throttle: f32, reverse: bool) -> bool {
-    let _ = (gear, speed, throttle, reverse);
-    false
+    gear == 0 && !reverse && throttle > 0.0 && speed >= crate::longitudinal_map::STANDSTILL_MPS
 }
 
 /// What `StallWatch` decided to say, if anything.
@@ -1697,6 +1698,23 @@ impl VehicleControlBridge {
             control.throttle = throttle;
             control.brake = brake;
 
+            // scensim #201: a car started at a velocity is in gear 0, and CARLA's gearbox may
+            // leave it there under a light throttle. Select first for this command; the next
+            // one hands the gearbox back, in gear. The gear is read from the actor's state,
+            // not by RPC.
+            let gear = v.control().map(|c| c.gear).unwrap_or(1);
+            if engage_first_gear(gear, speed, control.throttle, control.reverse) {
+                control.manual_gear_shift = true;
+                control.gear = 1;
+                if !FIRST_GEAR_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::info!(
+                        "Moving at {speed:.2} m/s in gear 0 with throttle {:.3}: first gear \
+                         selected (scensim #201)",
+                        control.throttle
+                    );
+                }
+            }
+
             // The two stages the bridge owns: turning the command into a CARLA control, and
             // the RPC that delivers it. Recorded rather than inferred -- see control_trace.
             let converted = std::time::Instant::now();
@@ -2233,8 +2251,14 @@ mod tests {
 
     #[test]
     fn no_throttle_or_reverse_engages_nothing() {
-        assert!(!engage_first_gear(0, 8.41, 0.0, false), "coasting or braking");
-        assert!(!engage_first_gear(0, 8.41, 0.3, true), "reverse is CARLA's own");
+        assert!(
+            !engage_first_gear(0, 8.41, 0.0, false),
+            "coasting or braking"
+        );
+        assert!(
+            !engage_first_gear(0, 8.41, 0.3, true),
+            "reverse is CARLA's own"
+        );
     }
 
     #[test]
