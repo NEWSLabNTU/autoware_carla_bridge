@@ -702,20 +702,6 @@ fn idle_spin_slice(remaining: Duration, max: Duration) -> Option<Duration> {
     }
 }
 
-/// Serve ROS callbacks for `duration`, in place of sleeping through it.
-///
-/// Everything the node owns is registered before the first vehicle exists -- the
-/// `/control/control_mode_request` service, Autoware's `/robot_description` and `/tf`
-/// subscriptions, `/clock` -- and before this existed nothing spun the executor again until
-/// a hero was found and the main loop started. A service call made while no ego existed was
-/// therefore not refused or queued-and-answered: it sat unanswered for minutes. Measured
-/// 2026-09-27: two `control_mode_request` probes made before the spawn both timed out at
-/// 30 s, then got their replies when the ego appeared. So every wait that has no vehicle to
-/// work on -- connecting, waiting for the hero, backing off after a failed attach -- pumps
-/// the executor instead of sleeping.
-///
-/// Drains with `SpinOptions::default()`, like the main loop, so a burst is served in one
-/// pass rather than one callback per slice.
 /// The main loop's side of a lockstep frame (pilot_lockstep::Port): the 1 ms spin that runs
 /// the control callback, the synchronous apply, the gate's DONE.
 struct LockstepPort<'a> {
@@ -736,8 +722,7 @@ impl pilot_lockstep::Port<(std::time::Instant, autoware_control_msgs::msg::Contr
         &mut self,
         (received, msg): (std::time::Instant, autoware_control_msgs::msg::Control),
     ) -> error::Result<()> {
-        self.control
-            .apply_stamped(received, &msg, &self.session.client)
+        self.control.apply_stamped(received, &msg)
     }
 
     fn done(&mut self, frame: u64) -> error::Result<()> {
@@ -745,6 +730,20 @@ impl pilot_lockstep::Port<(std::time::Instant, autoware_control_msgs::msg::Contr
     }
 }
 
+/// Serve ROS callbacks for `duration`, in place of sleeping through it.
+///
+/// Everything the node owns is registered before the first vehicle exists -- the
+/// `/control/control_mode_request` service, Autoware's `/robot_description` and `/tf`
+/// subscriptions, `/clock` -- and before this existed nothing spun the executor again until
+/// a hero was found and the main loop started. A service call made while no ego existed was
+/// therefore not refused or queued-and-answered: it sat unanswered for minutes. Measured
+/// 2026-09-27: two `control_mode_request` probes made before the spawn both timed out at
+/// 30 s, then got their replies when the ego appeared. So every wait that has no vehicle to
+/// work on -- connecting, waiting for the hero, backing off after a failed attach -- pumps
+/// the executor instead of sleeping.
+///
+/// Drains with `SpinOptions::default()`, like the main loop, so a burst is served in one
+/// pass rather than one callback per slice.
 fn pump_ros_for(executor: &mut rclrs::Executor, duration: Duration) {
     let deadline = std::time::Instant::now() + duration;
     while let Some(slice) = idle_spin_slice(
@@ -1109,6 +1108,14 @@ fn wait_for_vehicle(
     }
 }
 
+/// What every exit that runs no destructors (`std::process::exit`: an episode change, a physics
+/// drift) does first: leave the tick gate, so it stops waiting for this bridge (scensim #201),
+/// and flush the log.
+fn before_exit() {
+    pilot_lockstep::leave_on_exit();
+    log_writer::flush();
+}
+
 fn main() -> Result<()> {
     // Install color-eyre for better error reporting
     color_eyre::install().expect("Failed to install color-eyre");
@@ -1121,7 +1128,7 @@ fn main() -> Result<()> {
         log_writer::NonBlockingLog::new(std::io::stdout(), log_writer::QUEUE_LINES);
     // Flushed by an exit that runs no destructors too (an episode change, clock.rs).
     log_writer::keep_for_exit(log_guard);
-    clock::before_exit(log_writer::flush);
+    clock::before_exit(before_exit);
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1582,7 +1589,7 @@ fn main() -> Result<()> {
                     vehicle_physics::MAX_DRIFT_EXITS,
                     hero_vehicle.id()
                 );
-                log_writer::flush();
+                before_exit();
                 std::process::exit(vehicle_physics::PHYSICS_DRIFT_EXIT);
             }
         }
@@ -1776,7 +1783,8 @@ fn main() -> Result<()> {
         };
 
         // The pilot in lockstep (scensim #201): its own client, through which each frame's
-        // control is applied synchronously, and the tick gate, joined on the pilot's first control.
+        // control is applied synchronously, and the tick gate, joined now: every frame of this
+        // vehicle session is answered.
         let mut lockstep = if params.tick_gate.is_empty() {
             None
         } else {
@@ -1813,7 +1821,9 @@ fn main() -> Result<()> {
             control_mode.clone(),
             params.control_cmd_timeout_s,
             pedal_lags,
-            lockstep.as_ref().map(|l| l.queue.clone()),
+            lockstep
+                .as_ref()
+                .map(|l| (l.queue.clone(), l.client.clone())),
         )?;
         tracing::info!("Vehicle control bridge created");
 
@@ -2127,7 +2137,7 @@ fn main() -> Result<()> {
                         if let Err(e) = carla_vehicle.lock().unwrap().cleanup() {
                             tracing::warn!("Sensor cleanup before the drift exit failed: {e}");
                         }
-                        log_writer::flush();
+                        before_exit();
                         std::process::exit(vehicle_physics::PHYSICS_DRIFT_EXIT);
                     }
                 }
@@ -2211,31 +2221,25 @@ fn main() -> Result<()> {
             // The pilot in lockstep (scensim #201): this frame's control, applied before the
             // frame is answered on the tick gate, which holds the next tick until then.
             if let Some(ls) = lockstep.as_mut() {
-                match ls.joined() {
-                    Ok(true) => {
-                        let queue = ls.queue.clone();
-                        let bound = ls.bound;
-                        let answer = {
-                            let mut port = LockstepPort {
-                                executor: &mut executor,
-                                control: &vehicle_control,
-                                session: &*ls,
-                            };
-                            pilot_lockstep::answer_frame(
-                                &mut port,
-                                &queue,
-                                snapshot.frame() as u64,
-                                frame_stamp_ns,
-                                bound,
-                            )
-                        };
-                        match answer {
-                            Ok(a) => ls.record(&a),
-                            Err(e) => tracing::warn!("Lockstep answer failed this frame: {e}"),
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(e) => tracing::warn!("Lockstep: cannot join the tick gate: {e}"),
+                let queue = ls.queue.clone();
+                let bound = ls.bound;
+                let answer = {
+                    let mut port = LockstepPort {
+                        executor: &mut executor,
+                        control: &vehicle_control,
+                        session: &*ls,
+                    };
+                    pilot_lockstep::answer_frame(
+                        &mut port,
+                        &queue,
+                        snapshot.frame() as u64,
+                        frame_stamp_ns,
+                        bound,
+                    )
+                };
+                match answer {
+                    Ok(a) => ls.record(&a),
+                    Err(e) => tracing::warn!("Lockstep answer failed this frame: {e}"),
                 }
             }
 

@@ -1031,11 +1031,19 @@ pub struct VehicleControlBridge {
     /// apply_control_command with this bridge's settings: the main loop applies a lockstep
     /// frame's control through it (scensim #201)
     applier: Applier,
+    /// lockstep (scensim #201): the client every apply goes through synchronously, the
+    /// watchdog's stop and the manual driver's included, so none lands after the frame's
+    /// answer; None: LibCarla's async apply
+    sync: Option<Arc<Mutex<carla::client::Client>>>,
 }
 
 /// Controls by the stamp of the frame they answer, with the instant each arrived.
 pub type LockstepQueue =
     crate::pilot_lockstep::ControlQueue<(std::time::Instant, autoware_control_msgs::msg::Control)>;
+
+/// Lockstep's queue, which the control callback fills, and the client every apply then goes
+/// through synchronously (scensim #201).
+pub type Lockstep = (Arc<Mutex<LockstepQueue>>, Arc<Mutex<carla::client::Client>>);
 
 /// apply_control_command with the bridge's settings bound: the arrival instant, the command,
 /// and the client a lockstep apply goes through synchronously (None: LibCarla's async apply).
@@ -1071,8 +1079,12 @@ impl VehicleControlBridge {
         mode: Arc<ControlMode>,
         control_cmd_timeout_s: f64,
         pedal_lags: crate::pedal_lag::Lags,
-        lockstep: Option<Arc<Mutex<LockstepQueue>>>,
+        lockstep: Option<Lockstep>,
     ) -> Result<Self> {
+        let (lockstep, sync) = match lockstep {
+            Some((q, c)) => (Some(q), Some(c)),
+            None => (None, None),
+        };
         let steer_geometry = Self::read_steer_geometry(&vehicle);
         // A new vehicle session starts under Autoware, whatever the last one ended in.
         if mode.is_manual() {
@@ -1372,6 +1384,7 @@ impl VehicleControlBridge {
 
         Ok(Self {
             applier,
+            sync,
             velocity_pub,
             steering_pub,
             control_mode_pub,
@@ -2016,7 +2029,7 @@ impl VehicleControlBridge {
             gear: 0,
         };
         let sent_at = crate::apply_trace::mono_ns();
-        v.apply_control(&control)?;
+        Self::send_control(v, &control, self.sync.as_deref())?;
         crate::apply_trace::applied(sent_at, Some(&control));
         tracing::debug!(
             "MANUAL: steer={steer:.3} (tire {tire_angle:.3} rad), throttle={:.3}, brake={:.3}, \
@@ -2052,9 +2065,6 @@ impl VehicleControlBridge {
         Ok(())
     }
 
-    /// Tell the command path which frame is being processed. Called by the main loop with
-    /// the frame's stamp *before* it spins the executor, so every command drained in that
-    /// spin is stamped with this frame (docs/issues/024).
     /// LibCarla's async apply, or, in lockstep, a synchronous batch through `sync`, so the
     /// server holds the control when this returns (scensim #201).
     fn send_control(
@@ -2082,19 +2092,21 @@ impl VehicleControlBridge {
         Ok(())
     }
 
-    /// Applies a queued control synchronously through `client` (the lockstep frame's answer).
+    /// Applies a queued control synchronously (the lockstep frame's answer).
     pub fn apply_stamped(
         &self,
         received: std::time::Instant,
         msg: &autoware_control_msgs::msg::Control,
-        client: &Mutex<carla::client::Client>,
     ) -> Result<()> {
         if self.mode.is_manual() {
             return Ok(());
         }
-        (self.applier)(received, msg, Some(client))
+        (self.applier)(received, msg, self.sync.as_deref())
     }
 
+    /// Tell the command path which frame is being processed. Called by the main loop with
+    /// the frame's stamp *before* it spins the executor, so every command drained in that
+    /// spin is stamped with this frame (docs/issues/024).
     pub fn set_frame_time(&self, stamp: &builtin_interfaces::msg::Time) {
         *self.frame_time.lock().unwrap() = stamp.sec as f64 + stamp.nanosec as f64 * 1e-9;
     }
@@ -2155,7 +2167,7 @@ impl VehicleControlBridge {
                 let control =
                     watchdog_stop_control(self.longitudinal.as_ref(), speed, steer, reverse);
                 let sent_at = crate::apply_trace::mono_ns();
-                v.apply_control(&control)?;
+                Self::send_control(v, &control, self.sync.as_deref())?;
                 crate::apply_trace::applied(sent_at, Some(&control));
                 tracing::debug!(
                     "Watchdog stop: command {age_s:.2} s old, {speed:.2} m/s, brake {:.3}, \
