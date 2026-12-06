@@ -129,3 +129,44 @@ fn concurrent_sensor_threads_count_every_drop_once() {
     g.on_frame(BASE + 11_000_000_000);
     assert_eq!(g.take_done()[0].affected, 200);
 }
+
+// --- C3/C4: the names a fault uses, and the end-of-fault record --------------------------------
+
+#[test]
+fn the_vehicle_config_maps_each_carla_key_to_its_spec_id() {
+    let yaml = r#"
+sensors:
+  top: {id: top, blueprint: sensor.lidar.ray_cast, parameters: {}}
+  camera6/camera_link: {id: camera6, blueprint: sensor.camera.rgb}
+  imu_link: {blueprint: sensor.other.imu}
+"#;
+    let c: acb_bridge::VehicleConfig = serde_yaml::from_str(yaml).unwrap();
+    let ids = c.fault_ids();
+    assert_eq!(ids["top"], "top");
+    assert_eq!(ids["camera6/camera_link"], "camera6");
+    // a file from before the spec named ids: the key stands for itself
+    assert_eq!(ids["imu_link"], "imu_link");
+}
+
+#[test]
+fn a_done_fault_is_one_json_line() {
+    let d = Done {
+        id: "f1".into(),
+        sensor: "top".into(),
+        affected: 30,
+    };
+    let v: serde_json::Value =
+        serde_json::from_str(&acb_bridge::fault_gate::done_json(&d)).unwrap();
+    assert_eq!(v["id"], "f1");
+    assert_eq!(v["sensor"], "top");
+    assert_eq!(v["affected"], 30);
+}
+
+#[test]
+fn a_ros_stamp_reads_as_its_sim_ns() {
+    let t = builtin_interfaces::msg::Time {
+        sec: 1000,
+        nanosec: 50_000_000,
+    };
+    assert_eq!(acb_bridge::fault_gate::stamp_ns(&t), BASE + FRAME);
+}

@@ -177,3 +177,15 @@ impl FaultGate {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
+
+/// A ended fault as the `fault_done` topic carries it: one JSON object.
+pub fn done_json(done: &Done) -> String {
+    let _ = done;
+    String::from("{}")
+}
+
+/// A ROS stamp's sim time, ns (BASE_NS included), as the gate compares it.
+pub fn stamp_ns(stamp: &builtin_interfaces::msg::Time) -> i64 {
+    let _ = stamp;
+    0
+}

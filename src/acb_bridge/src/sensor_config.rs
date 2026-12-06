@@ -87,6 +87,11 @@ pub struct SensorDefinition {
     #[serde(default)]
     pub parameters: HashMap<String, String>,
 
+    /// The spec's sensor id (sim_vehicle_spec's carla_sensors.yaml `id`, scensim #198): the
+    /// name a sensor fault gives it. None in a file from before ids: the key stands for it.
+    #[serde(default)]
+    pub id: Option<String>,
+
     /// A semantic lidar's intensity model (sim_vehicle_spec's `carla.intensity`): the
     /// reflectance by CARLA semantic tag id. Required for `sensor.lidar.ray_cast_semantic`,
     /// refused on anything else.
@@ -145,6 +150,11 @@ impl SensorDefinition {
 }
 
 impl VehicleConfig {
+    /// Each sensor's CARLA key and the spec id a sensor fault names it by (scensim #198).
+    pub fn fault_ids(&self) -> std::collections::HashMap<String, String> {
+        std::collections::HashMap::new()
+    }
+
     /// Load configuration from a YAML file
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
