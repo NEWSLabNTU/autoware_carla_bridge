@@ -243,7 +243,7 @@ V2X (`/perception/traffic_light_recognition/external/traffic_signals`).
 A scenario can make a sensor fail for a while (scensim's `scensim.fault`, scensim
 `docs/design/sensor-faults.md`). scensim's vehicle agent calls `/scensim/vehicle/fault`
 (`sim_vehicle_interfaces/srv/Fault`, from `autoware_sim_vehicle`) with a fault id, the kind
-(`sensor_dropout`, the only one), a sensor and a duration in sim seconds. The sensor is named
+(`sensor_dropout` here; the actuator kinds below), a sensor and a duration in sim seconds. The sensor is named
 by the spec's id (`id` in `carla_sensors.yaml`: `top`, `camera6`, `imu`, `gnss` on the
 Model 3), or `velocity` or `steering` for the two status reports.
 
@@ -256,6 +256,47 @@ of messages it dropped. A fault is refused, with the reason in the answer, for a
 a duration that is not positive and finite, a sensor the car does not have (the reason lists
 them), a sensor already faulted, the ECU's sensors (`ecu.*`: CARLA's physics drives the car,
 not `sim_vehicle_ecu`), and before the first frame.
+
+### Actuator faults on CARLA
+
+The same service takes actuator faults (scensim #196, scensim
+`docs/design/actuator-faults.md`, scope A). The `sensor` field names the target, and `value`
+carries the kind's parameter; NaN means the default. CARLA has one throttle, one brake and one
+steer, and acb's Keeper holds the physics control to the spec. So each fault acts on the
+control acb is about to send, in `apply_control_command`, just before `send_control`. That
+covers the free path and the lockstep path. Each one is an approximation of the fault the
+ECU models on Isaac, and its record names it:
+
+| Kind | Target | Value | On CARLA (`approximation`) |
+|---|---|---|---|
+| `drive_loss` | `drive` | `remaining` in [0, 1), default 0 | throttle x remaining. CARLA's engine follows the throttle through its torque curve and gears, and CARLA has no regen |
+| `drive_stuck` | `drive` | none | throttle held at its value on the window's first frame; braking still works |
+| `brake_loss` | `brake` | `remaining` in [0, 1), default 0 | brake x remaining |
+| `steer_stuck` | `steering` | none | steer held at its value on the window's first frame |
+| `steer_assist_loss` | `steering` | `rate` in (0, 1), default 0.2 | acb's steering dynamics (`SteerDynamics`) at rate x their rate limit. When that limit is off (`steer_rate_limit_deg_s:=0`, the default), CARLA's own ~150 deg/s wheel slew stands in for it, or the fault would do nothing |
+
+`brake.front`, `brake.rear` and `brake.<fl|fr|rl|rr>` are refused by name as not available on
+CARLA: a circuit or a wheel would need the physics control. An unknown kind or target is
+refused with the valid ones listed, and so is a value out of range. A kind that takes no value
+(`sensor_dropout`, `drive_stuck`, `steer_stuck`) ignores whatever `value` holds, so an agent
+that sends none (ROS's 0.0) is never refused for it. A second fault on a target already
+faulted is refused. Sensor faults and actuator faults are kept apart, so the `steering` report
+and the `steering` actuator can each be faulted.
+
+The window is the sensor faults' window, read in frames. A control applied at a frame stamped
+in (t, t + duration] is faulted. A hold takes the value of the window's first control and
+lets go on the first frame outside the window. `affected` counts the window's frames (30 for
+1.5 s at 20 Hz). In lockstep one control is applied per frame, so the window is exact. On the
+free path, controls arrive at Autoware's rate, not on frames, and CARLA keeps the last
+control applied. A scale or hold therefore ends with the first command after the window,
+which can be up to one command period late. With no fault in force, the control is the same
+bit for bit. The record on `fault_done` adds `"kind"`, `"value"` (the value it ran with,
+`null` for a kind without one) and `"approximation"` to `{"id", "sensor", "affected"}`.
+A sensor fault's record is unchanged.
+
+Two controls do not pass through the faults. The command watchdog's stop, when Autoware has
+gone silent (docs/issues/024), brakes as specified. The scripted driver in MANUAL
+(`allow_manual:=true`) drives as specified.
 
 ## Vehicle Interface
 
