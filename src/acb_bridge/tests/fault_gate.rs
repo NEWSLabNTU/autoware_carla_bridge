@@ -1,7 +1,7 @@
 //! scensim #198, plan task C1: the fault gate's window, count and refusals.
 use std::collections::HashMap;
 
-use acb_bridge::fault_gate::{Done, FaultGate};
+use acb_bridge::fault_gate::{ActuatorDone, Done, FaultGate, Pedals};
 
 const BASE: i64 = 1_000_000_000_000;
 const FRAME: i64 = 50_000_000; // 20 Hz
@@ -45,7 +45,8 @@ fn a_dropout_drops_exactly_its_window_at_20_hz() {
         vec![Done {
             id: "f1".into(),
             sensor: "top".into(),
-            affected: 30
+            affected: 30,
+            actuator: None,
         }]
     );
     assert!(g.take_done().is_empty());
@@ -174,6 +175,7 @@ fn a_done_fault_is_one_json_line() {
         id: "f1".into(),
         sensor: "top".into(),
         affected: 30,
+        actuator: None,
     };
     let v: serde_json::Value =
         serde_json::from_str(&acb_bridge::fault_gate::done_json(&d)).unwrap();
@@ -403,4 +405,278 @@ fn the_service_passes_fault_srvs_value() {
     let a = acb_bridge::fault_gate::answer(&g, &req("g", "drive_loss", "drive", 0.25));
     assert!(a.applied, "{}", a.reason);
     assert_eq!((a.onset_sim_ns, a.end_sim_ns), (BASE, BASE + 1_000_000_000));
+}
+
+// --- scensim #196, plan tasks C2 and C3: at the control, and the done record --------------------
+
+fn pedals(throttle: f32, brake: f32, steer: f32) -> Pedals {
+    Pedals {
+        throttle,
+        brake,
+        steer,
+    }
+}
+
+/// Runs frames 0..=n from BASE, with the control `command(k)` applied at each, and gives what
+/// the gate let through; the fault was asked at BASE.
+fn run(g: &FaultGate, n: i64, command: impl Fn(i64) -> Pedals) -> Vec<Pedals> {
+    (0..=n)
+        .map(|k| {
+            let at = BASE + k * FRAME;
+            g.on_frame(at);
+            let mut p = command(k);
+            g.on_control(at, &mut p);
+            p
+        })
+        .collect()
+}
+
+fn faulted(kind: &str, target: &str, duration_s: f64, value: f64) -> FaultGate {
+    let g = gate();
+    g.on_frame(BASE);
+    let a = g.request("f", kind, target, duration_s, value);
+    assert!(a.applied, "{}", a.reason);
+    g
+}
+
+#[test]
+fn drive_loss_scales_the_throttle_over_exactly_its_frames() {
+    let g = faulted("drive_loss", "drive", 1.5, 0.25);
+    let out = run(&g, 40, |_| pedals(0.8, 0.1, -0.3));
+    for (k, p) in out.iter().enumerate() {
+        let inside = (1..=30).contains(&k);
+        assert_eq!(
+            p.throttle,
+            if inside { 0.8 * 0.25 } else { 0.8 },
+            "frame {k}"
+        );
+        assert_eq!((p.brake, p.steer), (0.1, -0.3), "frame {k}");
+    }
+}
+
+#[test]
+fn drive_loss_without_a_value_takes_all_the_throttle() {
+    let g = faulted("drive_loss", "drive", 1.0, NAN);
+    let out = run(&g, 1, |_| pedals(0.6, 0.0, 0.0));
+    assert_eq!(out[1].throttle, 0.0);
+}
+
+#[test]
+fn brake_loss_scales_the_brake() {
+    let g = faulted("brake_loss", "brake", 1.0, 0.4);
+    let out = run(&g, 25, |_| pedals(0.0, 0.5, 0.2));
+    for (k, p) in out.iter().enumerate() {
+        let inside = (1..=20).contains(&k);
+        assert_eq!(p.brake, if inside { 0.5 * 0.4 } else { 0.5 }, "frame {k}");
+        assert_eq!((p.throttle, p.steer), (0.0, 0.2), "frame {k}");
+    }
+}
+
+#[test]
+fn drive_stuck_holds_the_window_first_frames_throttle_and_lets_go_after_it() {
+    // the command changes on every frame, inside the window too
+    let g = faulted("drive_stuck", "drive", 1.5, 0.0);
+    let throttle = |k: i64| 0.1 + 0.01 * k as f32;
+    let brake = |k: i64| 0.02 * k as f32;
+    let out = run(&g, 40, |k| pedals(throttle(k), brake(k), 0.0));
+    assert_eq!(
+        out[0].throttle,
+        throttle(0),
+        "before the window: as commanded"
+    );
+    for (k, p) in out.iter().enumerate().take(31).skip(1) {
+        assert_eq!(
+            p.throttle,
+            throttle(1),
+            "frame {k}: held at the first frame's"
+        );
+        assert_eq!(p.brake, brake(k as i64), "frame {k}: braking still works");
+    }
+    for (k, p) in out.iter().enumerate().skip(31) {
+        assert_eq!(p.throttle, throttle(k as i64), "frame {k}: released");
+    }
+}
+
+#[test]
+fn steer_stuck_holds_the_window_first_frames_steer_and_lets_go_after_it() {
+    let g = faulted("steer_stuck", "steering", 1.0, NAN);
+    let steer = |k: i64| -0.5 + 0.03 * k as f32;
+    let out = run(&g, 25, |k| pedals(0.3, 0.0, steer(k)));
+    assert_eq!(out[0].steer, steer(0));
+    for (k, p) in out.iter().enumerate().take(21).skip(1) {
+        assert_eq!(p.steer, steer(1), "frame {k}: held");
+        assert_eq!(p.throttle, 0.3, "frame {k}");
+    }
+    assert_eq!(
+        out[21].steer,
+        steer(21),
+        "released on the first frame outside"
+    );
+}
+
+#[test]
+fn steer_assist_loss_gives_its_rate_over_its_window_and_leaves_the_pedals() {
+    let g = faulted("steer_assist_loss", "steering", 1.0, NAN);
+    assert_eq!(g.steer_rate_factor(BASE), None, "the frame it was asked at");
+    assert_eq!(
+        g.steer_rate_factor(BASE + FRAME),
+        Some(0.2),
+        "the default rate"
+    );
+    assert_eq!(g.steer_rate_factor(BASE + 20 * FRAME), Some(0.2));
+    assert_eq!(g.steer_rate_factor(BASE + 21 * FRAME), None);
+    let out = run(&g, 3, |_| pedals(0.4, 0.1, 0.7));
+    assert!(out.iter().all(|p| *p == pedals(0.4, 0.1, 0.7)));
+    let g = faulted("steer_assist_loss", "steering", 1.0, 0.6);
+    assert_eq!(g.steer_rate_factor(BASE + FRAME), Some(0.6));
+}
+
+#[test]
+fn faults_on_two_targets_combine() {
+    let g = gate();
+    g.on_frame(BASE);
+    assert!(g.request("d", "drive_loss", "drive", 1.0, 0.5).applied);
+    assert!(g.request("b", "brake_loss", "brake", 1.0, 0.25).applied);
+    assert!(g.request("s", "steer_stuck", "steering", 1.0, NAN).applied);
+    let out = run(&g, 2, |k| pedals(0.4, 0.8, 0.1 * k as f32));
+    assert_eq!(out[1], pedals(0.2, 0.2, 0.1));
+    assert_eq!(out[2], pedals(0.2, 0.2, 0.1));
+}
+
+#[test]
+fn without_a_fault_in_force_the_control_is_bit_identical() {
+    let values = [
+        pedals(0.123_456_79, 0.0, -0.0),
+        pedals(0.0, 0.987_654_3, 0.333_333_34),
+        pedals(1.0, 1.0, -1.0),
+        pedals(f32::MIN_POSITIVE, 1e-30, -0.707_106_8),
+    ];
+    let bits = |p: &Pedals| (p.throttle.to_bits(), p.brake.to_bits(), p.steer.to_bits());
+    let check = |g: &FaultGate, at: i64| {
+        for v in values {
+            let mut p = v;
+            g.on_control(at, &mut p);
+            assert_eq!(bits(&p), bits(&v), "at {at}");
+        }
+    };
+    // no fault at all, and before a first frame
+    check(&gate(), BASE);
+    // a sensor fault in force
+    let g = gate();
+    g.on_frame(BASE);
+    assert!(g.request("s", "sensor_dropout", "top", 1.0, 0.0).applied);
+    check(&g, BASE + FRAME);
+    // actuator faults, at their onset frame and past their end
+    for (kind, target) in [
+        ("drive_loss", "drive"),
+        ("drive_stuck", "drive"),
+        ("brake_loss", "brake"),
+        ("steer_stuck", "steering"),
+        ("steer_assist_loss", "steering"),
+    ] {
+        let g = faulted(kind, target, 1.0, NAN);
+        check(&g, BASE);
+        check(&g, BASE + 21 * FRAME);
+        assert_eq!(g.steer_rate_factor(BASE + 21 * FRAME), None);
+    }
+}
+
+#[test]
+fn an_actuator_fault_counts_its_frames_and_is_done_with_its_approximation() {
+    let g = faulted("drive_loss", "drive", 1.5, 0.3);
+    // frame 50 is the end plus the grace exactly: still kept
+    run(&g, 50, |_| pedals(0.5, 0.0, 0.0));
+    assert!(g.take_done().is_empty(), "kept for the grace past its end");
+    g.on_frame(BASE + 51 * FRAME);
+    let done = g.take_done();
+    assert_eq!(done.len(), 1);
+    let d = &done[0];
+    assert_eq!((d.id.as_str(), d.sensor.as_str()), ("f", "drive"));
+    assert_eq!(d.affected, 30, "1.5 s at 20 Hz");
+    let a = d.actuator.as_ref().expect("an actuator fault's record");
+    assert_eq!(a.kind, "drive_loss");
+    assert_eq!(a.value, Some(0.3));
+    assert!(
+        a.approximation.contains("throttle x remaining"),
+        "{}",
+        a.approximation
+    );
+}
+
+#[test]
+fn each_kind_names_what_carla_does() {
+    for (kind, target, value, want_value, says) in [
+        (
+            "drive_loss",
+            "drive",
+            NAN,
+            Some(0.0),
+            "throttle x remaining",
+        ),
+        ("drive_stuck", "drive", 0.0, None, "throttle held"),
+        ("brake_loss", "brake", 0.5, Some(0.5), "brake x remaining"),
+        ("steer_stuck", "steering", NAN, None, "steer held"),
+        ("steer_assist_loss", "steering", NAN, Some(0.2), "rate"),
+    ] {
+        let g = faulted(kind, target, 0.1, value);
+        run(&g, 3, |_| pedals(0.5, 0.5, 0.5));
+        g.on_frame(BASE + 2_000_000_000);
+        let done = g.take_done();
+        let a = done[0].actuator.as_ref().unwrap();
+        assert_eq!((a.kind.as_str(), a.value), (kind, want_value));
+        assert!(
+            a.approximation.contains(says),
+            "{kind}: {}",
+            a.approximation
+        );
+        assert_eq!(done[0].affected, 2, "{kind}: 0.1 s at 20 Hz");
+    }
+}
+
+#[test]
+fn an_actuator_done_record_carries_kind_value_and_approximation() {
+    let d = Done {
+        id: "f2".into(),
+        sensor: "brake".into(),
+        affected: 20,
+        actuator: Some(ActuatorDone {
+            kind: "brake_loss".into(),
+            value: Some(0.25),
+            approximation: "brake x remaining".into(),
+        }),
+    };
+    let v: serde_json::Value =
+        serde_json::from_str(&acb_bridge::fault_gate::done_json(&d)).unwrap();
+    assert_eq!(v["id"], "f2");
+    assert_eq!(v["sensor"], "brake");
+    assert_eq!(v["affected"], 20);
+    assert_eq!(v["kind"], "brake_loss");
+    assert_eq!(v["value"], 0.25);
+    assert_eq!(v["approximation"], "brake x remaining");
+    // a kind without a value: null, never NaN (not JSON)
+    let d = Done {
+        actuator: Some(ActuatorDone {
+            kind: "steer_stuck".into(),
+            value: None,
+            approximation: "steer held".into(),
+        }),
+        ..d
+    };
+    let v: serde_json::Value =
+        serde_json::from_str(&acb_bridge::fault_gate::done_json(&d)).unwrap();
+    assert!(v["value"].is_null());
+}
+
+#[test]
+fn a_sensor_faults_done_record_is_unchanged() {
+    let g = gate();
+    g.on_frame(BASE);
+    assert!(g.request("f", "sensor_dropout", "top", 0.1, 0.0).applied);
+    g.on_frame(BASE + 2_000_000_000);
+    let done = g.take_done();
+    assert_eq!(done[0].actuator, None);
+    let v: serde_json::Value =
+        serde_json::from_str(&acb_bridge::fault_gate::done_json(&done[0])).unwrap();
+    let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["affected", "id", "sensor"]);
 }

@@ -2498,6 +2498,35 @@ mod tests {
     }
 
     #[test]
+    fn steer_assist_loss_scales_the_rate_limit() {
+        // scensim #196: the steering follows at `rate` of its rate limit
+        let d = dyn_(20.0, 0.2);
+        let f = faulted_steer_dynamics(&d, Some(0.5));
+        assert!((f.rate_limit - 10f32.to_radians()).abs() < 1e-6);
+        assert_eq!(f.time_constant, 0.2);
+        // a 20 Hz step from straight towards full lock: half the step
+        let full = steer_dynamics_step(&d, Some((0.0, 1.0)), 1.0, 1.05);
+        let half = steer_dynamics_step(&f, Some((0.0, 1.0)), 1.0, 1.05);
+        assert!((half - full / 2.0).abs() < 1e-6, "{half} vs {full}");
+    }
+
+    #[test]
+    fn steer_assist_loss_without_a_rate_limit_scales_carlas_own_slew() {
+        let off = SteerDynamics::default();
+        let f = faulted_steer_dynamics(&off, Some(0.2));
+        assert!((f.rate_limit - 0.2 * CARLA_STEER_SLEW_DEG_S.to_radians()).abs() < 1e-6);
+        assert_eq!(f.time_constant, 0.0);
+        assert!(!f.is_off());
+    }
+
+    #[test]
+    fn no_steer_assist_loss_leaves_the_dynamics_as_they_are() {
+        for d in [SteerDynamics::default(), dyn_(20.0, 0.2), dyn_(0.0, 0.1)] {
+            assert_eq!(faulted_steer_dynamics(&d, None), d);
+        }
+    }
+
+    #[test]
     fn steer_dynamics_bounds_a_long_gap_and_ignores_time_going_back() {
         let d = dyn_(20.0, 0.0);
         let after_pause = steer_dynamics_step(&d, Some((0.0, 0.0)), 1.0, 600.0);
