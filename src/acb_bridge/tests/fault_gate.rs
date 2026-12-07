@@ -549,7 +549,7 @@ fn without_a_fault_in_force_the_control_is_bit_identical() {
         pedals(0.123_456_79, 0.0, -0.0),
         pedals(0.0, 0.987_654_3, 0.333_333_34),
         pedals(1.0, 1.0, -1.0),
-        pedals(f32::MIN_POSITIVE, 1e-30, -0.707_106_8),
+        pedals(f32::MIN_POSITIVE, 1e-30, -0.612_345_7),
     ];
     let bits = |p: &Pedals| (p.throttle.to_bits(), p.brake.to_bits(), p.steer.to_bits());
     let check = |g: &FaultGate, at: i64| {

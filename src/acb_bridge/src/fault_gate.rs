@@ -13,14 +13,98 @@
 //! Sensors are named by the spec's id (carla_sensors.yaml's `id`; `top`, `camera6`, `imu`,
 //! `gnss` on the Model 3), and the two reports acb publishes by `velocity` and `steering`.
 //! The gate runs on CARLA's sensor threads: it takes its lock briefly and never waits.
+//!
+//! Actuator faults (scensim #196, scensim docs/design/actuator-faults.md), scope A: CARLA has
+//! one throttle, one brake and one steer, so they act on the control acb sends, in
+//! `apply_control_command` before `send_control` (the free and the lockstep paths alike).
+//! `drive_loss` and `drive_stuck` on `drive`, `brake_loss` on `brake`, `steer_stuck` and
+//! `steer_assist_loss` on `steering`, with Fault.srv's `value` (NaN: the kind's default). A
+//! brake circuit or wheel (`brake.front`, `brake.rear`, `brake.<fl|fr|rl|rr>`) is refused by
+//! name: it would need the physics control, which the Keeper holds to the spec. A control
+//! applied at a frame stamped in `(onset, end]` is faulted; a hold takes the value of the
+//! window's first frame and lets go on the first frame outside it. `affected` counts the
+//! window's frames. A kind that takes no value (sensor_dropout, drive_stuck, steer_stuck)
+//! ignores whatever `value` holds: an agent that sends none leaves ROS's 0.0. Each record of
+//! an actuator fault names what CARLA does in its place (`approximation`).
 
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Mutex,
 };
 
-/// The one kind scope B implements.
+/// The sensor faults' one kind.
 pub const SENSOR_DROPOUT: &str = "sensor_dropout";
+/// Every kind the gate takes: the sensor fault, then the actuator faults (scensim #196).
+pub const KINDS: [&str; 6] = [
+    SENSOR_DROPOUT,
+    "drive_loss",
+    "drive_stuck",
+    "brake_loss",
+    "steer_stuck",
+    "steer_assist_loss",
+];
+/// The brake targets CARLA cannot fault: it has one brake for the car (scope A).
+pub const NOT_ON_CARLA: [&str; 6] = [
+    "brake.front",
+    "brake.rear",
+    "brake.fl",
+    "brake.fr",
+    "brake.rl",
+    "brake.rr",
+];
+
+/// An actuator kind's value: its name, default, and range `low..high` (high excluded; low
+/// included when `low_in`).
+struct Param {
+    name: &'static str,
+    default: f64,
+    low: f64,
+    high: f64,
+    low_in: bool,
+}
+
+const REMAINING: Param = Param {
+    name: "remaining",
+    default: 0.0,
+    low: 0.0,
+    high: 1.0,
+    low_in: true,
+};
+
+/// Each actuator kind: its target on CARLA, its value (None: takes none) and what CARLA does.
+fn actuator_kind(kind: &str) -> Option<(&'static str, Option<Param>, &'static str)> {
+    Some(match kind {
+        "drive_loss" => (
+            "drive",
+            Some(REMAINING),
+            "throttle x remaining (CARLA's engine follows the throttle; no regen on CARLA)",
+        ),
+        "drive_stuck" => (
+            "drive",
+            None,
+            "throttle held at its value on the window's first frame",
+        ),
+        "brake_loss" => ("brake", Some(REMAINING), "brake x remaining"),
+        "steer_stuck" => (
+            "steering",
+            None,
+            "steer held at its value on the window's first frame",
+        ),
+        "steer_assist_loss" => (
+            "steering",
+            Some(Param {
+                name: "rate",
+                default: 0.2,
+                low: 0.0,
+                high: 1.0,
+                low_in: false,
+            }),
+            "steering rate limit x rate (acb's SteerDynamics; CARLA's own ~150 deg/s wheel \
+             slew when acb's limit is off)",
+        ),
+        _ => return None,
+    })
+}
 /// How long past its end a fault is kept before it is reported done, ns.
 pub const GRACE_NS: i64 = 1_000_000_000;
 /// The reports acb publishes besides its sensors, by the names a fault gives them.
@@ -35,12 +119,33 @@ pub struct Answer {
     pub end_sim_ns: i64,
 }
 
-/// A fault that has ended: its id and how many measurements it dropped.
+/// A fault that has ended: its id, its sensor or target, and how many measurements it dropped
+/// (a sensor fault) or frames it covered (an actuator fault).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Done {
     pub id: String,
     pub sensor: String,
     pub affected: u64,
+    /// An actuator fault's kind, value and approximation; None for a sensor fault.
+    pub actuator: Option<ActuatorDone>,
+}
+
+/// What an actuator fault's record adds (scensim #196).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActuatorDone {
+    pub kind: String,
+    /// The value it ran with (the default when none was given); None for a kind without one.
+    pub value: Option<f64>,
+    /// What CARLA does in its place.
+    pub approximation: String,
+}
+
+/// The three values of a control an actuator fault acts on (CARLA's VehicleControl's).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pedals {
+    pub throttle: f32,
+    pub brake: f32,
+    pub steer: f32,
 }
 
 pub struct FaultGate {
@@ -53,6 +158,9 @@ pub struct FaultGate {
 struct State {
     now_ns: Option<i64>,
     active: BTreeMap<String, Active>,
+    /// Actuator faults by target, apart from the sensors (`steering` is both a report and an
+    /// actuator).
+    actuators: BTreeMap<String, Actuator>,
     done: Vec<Done>,
 }
 
@@ -61,6 +169,25 @@ struct Active {
     onset: i64,
     end: i64,
     affected: u64,
+}
+
+struct Actuator {
+    id: String,
+    kind: String,
+    /// The value it runs with (the default when none was given); None for a kind without one.
+    value: Option<f64>,
+    onset: i64,
+    end: i64,
+    /// Frames of the window seen.
+    affected: u64,
+    /// A hold's value, taken at the window's first control.
+    held: Option<f32>,
+}
+
+impl Actuator {
+    fn covers(&self, at_ns: i64) -> bool {
+        at_ns > self.onset && at_ns <= self.end
+    }
 }
 
 impl FaultGate {
@@ -100,22 +227,53 @@ impl FaultGate {
                     id: a.id,
                     sensor,
                     affected: a.affected,
+                    actuator: None,
+                });
+            }
+        }
+        // an actuator fault counts the frames of its window
+        for a in st.actuators.values_mut() {
+            if a.covers(now_ns) {
+                a.affected += 1;
+            }
+        }
+        let ended: Vec<String> = st
+            .actuators
+            .iter()
+            .filter(|(_, a)| now_ns > a.end + GRACE_NS)
+            .map(|(t, _)| t.clone())
+            .collect();
+        for target in ended {
+            if let Some(a) = st.actuators.remove(&target) {
+                let approximation = actuator_kind(&a.kind).map_or("", |k| k.2).to_string();
+                st.done.push(Done {
+                    id: a.id,
+                    sensor: target,
+                    affected: a.affected,
+                    actuator: Some(ActuatorDone {
+                        kind: a.kind,
+                        value: a.value,
+                        approximation,
+                    }),
                 });
             }
         }
     }
 
-    /// A fault request (Fault.srv).
-    pub fn request(&self, id: &str, kind: &str, sensor: &str, duration_s: f64) -> Answer {
-        let refuse = |reason: String| Answer {
-            applied: false,
-            reason,
-            onset_sim_ns: 0,
-            end_sim_ns: 0,
-        };
-        if kind != SENSOR_DROPOUT {
+    /// A fault request (Fault.srv). `sensor` is a sensor fault's sensor or an actuator fault's
+    /// target; `value` the kind's parameter, NaN for none (the kind's default).
+    pub fn request(
+        &self,
+        id: &str,
+        kind: &str,
+        sensor: &str,
+        duration_s: f64,
+        value: f64,
+    ) -> Answer {
+        if !KINDS.contains(&kind) {
             return refuse(format!(
-                "fault kind {kind:?}: acb implements {SENSOR_DROPOUT} only"
+                "fault kind {kind:?}: acb implements {}",
+                KINDS.join(", ")
             ));
         }
         if !(duration_s.is_finite() && duration_s > 0.0) {
@@ -123,6 +281,11 @@ impl FaultGate {
                 "duration {duration_s} s: a positive, finite sim time"
             ));
         }
+        if kind != SENSOR_DROPOUT {
+            return self.request_actuator(id, kind, sensor, duration_s, value);
+        }
+        // sensor_dropout takes no value and ignores whatever comes: an agent that does not
+        // send one leaves ROS's 0.0
         if sensor.starts_with("ecu.") {
             return refuse(format!(
                 "{sensor}: the ECU does not drive the car on CARLA (CARLA's physics does)"
@@ -159,6 +322,112 @@ impl FaultGate {
         }
     }
 
+    fn request_actuator(
+        &self,
+        id: &str,
+        kind: &str,
+        target: &str,
+        duration_s: f64,
+        value: f64,
+    ) -> Answer {
+        let Some((valid, param, _)) = actuator_kind(kind) else {
+            return refuse(format!("fault kind {kind:?}: not an actuator fault"));
+        };
+        if NOT_ON_CARLA.contains(&target) && kind == "brake_loss" {
+            return refuse(format!(
+                "{kind} on {target}: not available on CARLA, which has one brake for the \
+                 whole car (a circuit or wheel would need the physics control); its targets: \
+                 {valid}"
+            ));
+        }
+        if target != valid {
+            return refuse(format!(
+                "{kind} has no target {target:?}; its targets: {valid}"
+            ));
+        }
+        // a kind without a value ignores whatever comes (ROS's 0.0 from an agent that sends
+        // none)
+        let value = match param {
+            None => None,
+            Some(p) if value.is_nan() => Some(p.default),
+            Some(p) => {
+                let above = if p.low_in {
+                    value >= p.low
+                } else {
+                    value > p.low
+                };
+                if !(value.is_finite() && above && value < p.high) {
+                    return refuse(format!(
+                        "{kind} {} {value:?}: in {}{}, {})",
+                        p.name,
+                        if p.low_in { "[" } else { "(" },
+                        p.low,
+                        p.high
+                    ));
+                }
+                Some(value)
+            }
+        };
+        let mut st = self.lock();
+        let Some(now) = st.now_ns else {
+            return refuse("no world frame yet".into());
+        };
+        if let Some(a) = st.actuators.get(target) {
+            return refuse(format!("{target} is already faulted (fault {})", a.id));
+        }
+        let end = now + crate::clock::nanos(duration_s);
+        st.actuators.insert(
+            target.to_string(),
+            Actuator {
+                id: id.to_string(),
+                kind: kind.to_string(),
+                value,
+                onset: now,
+                end,
+                affected: 0,
+                held: None,
+            },
+        );
+        Answer {
+            applied: true,
+            reason: String::new(),
+            onset_sim_ns: now,
+            end_sim_ns: end,
+        }
+    }
+
+    /// The actuator faults in force at the frame stamped `at_ns` on the control acb is about
+    /// to send: a loss scales its pedal, a hold keeps the value of the window's first control.
+    /// With none in force the control is left untouched.
+    pub fn on_control(&self, at_ns: i64, pedals: &mut Pedals) {
+        let mut st = self.lock();
+        for a in st.actuators.values_mut() {
+            if !a.covers(at_ns) {
+                continue;
+            }
+            let remaining = a.value.unwrap_or(0.0) as f32;
+            match a.kind.as_str() {
+                "drive_loss" => pedals.throttle *= remaining,
+                "brake_loss" => pedals.brake *= remaining,
+                "drive_stuck" => pedals.throttle = *a.held.get_or_insert(pedals.throttle),
+                "steer_stuck" => pedals.steer = *a.held.get_or_insert(pedals.steer),
+                // steer_assist_loss acts in the steering dynamics (steer_rate_factor)
+                _ => {}
+            }
+        }
+    }
+
+    /// steer_assist_loss's rate at the frame stamped `at_ns`, None when none is in force: the
+    /// steering dynamics then run at that share of their rate limit.
+    pub fn steer_rate_factor(&self, at_ns: i64) -> Option<f32> {
+        let st = self.lock();
+        st.actuators
+            .values()
+            .find(|a| a.kind == "steer_assist_loss" && a.covers(at_ns))
+            .and_then(|a| a.value)
+            .map(|v| v as f32)
+    }
+
     /// Whether the measurement of `key` (a CARLA key, or a report's name) stamped `stamp_ns`
     /// goes out; a dropped one is counted against its fault.
     pub fn pass(&self, key: &str, stamp_ns: i64) -> bool {
@@ -184,9 +453,59 @@ impl FaultGate {
     }
 }
 
-/// An ended fault as the `fault_done` topic carries it: one JSON object.
+fn refuse(reason: String) -> Answer {
+    Answer {
+        applied: false,
+        reason,
+        onset_sim_ns: 0,
+        end_sim_ns: 0,
+    }
+}
+
+/// An ended fault as the `fault_done` topic carries it: one JSON object. An actuator fault's
+/// adds its kind, its value (null for none) and CARLA's approximation.
 pub fn done_json(done: &Done) -> String {
-    serde_json::json!({"id": done.id, "sensor": done.sensor, "affected": done.affected}).to_string()
+    let mut v =
+        serde_json::json!({"id": done.id, "sensor": done.sensor, "affected": done.affected});
+    if let Some(a) = &done.actuator {
+        v["kind"] = a.kind.clone().into();
+        // a non-finite value cannot be one (the gate refuses it), and serde_json writes null
+        v["value"] = a.value.into();
+        v["approximation"] = a.approximation.clone().into();
+    }
+    v.to_string()
+}
+
+/// The Fault service's answer to a request, through the gate.
+pub fn answer(
+    gate: &FaultGate,
+    req: &sim_vehicle_interfaces::srv::fault::Fault_Request,
+) -> sim_vehicle_interfaces::srv::fault::Fault_Response {
+    let a = gate.request(&req.id, &req.kind, &req.sensor, req.duration_s, req.value);
+    if a.applied {
+        tracing::info!(
+            "fault {} {} on {} for {} s (value {}): from sim {} ns to {} ns (scensim #198, #196)",
+            req.id,
+            req.kind,
+            req.sensor,
+            req.duration_s,
+            req.value,
+            a.onset_sim_ns,
+            a.end_sim_ns
+        );
+    } else {
+        tracing::warn!(
+            "fault {} refused: {} (scensim #198, #196)",
+            req.id,
+            a.reason
+        );
+    }
+    sim_vehicle_interfaces::srv::fault::Fault_Response {
+        applied: a.applied,
+        reason: a.reason,
+        onset_sim_ns: a.onset_sim_ns,
+        end_sim_ns: a.end_sim_ns,
+    }
 }
 
 /// A ROS stamp's sim time, ns (BASE_NS included), as the gate compares it.
@@ -209,36 +528,15 @@ impl FaultService {
 
     pub fn new(node: &rclrs::Node, gate: std::sync::Arc<FaultGate>) -> crate::Result<Self> {
         use rclrs::IntoPrimitiveOptions;
-        use sim_vehicle_interfaces::srv::fault::{Fault_Request, Fault_Response};
+        use sim_vehicle_interfaces::srv::fault::Fault_Request;
         let g = gate.clone();
         let service = node.create_service::<sim_vehicle_interfaces::srv::Fault, _>(
             Self::SERVICE_NAME,
-            move |req: Fault_Request| {
-                let a = g.request(&req.id, &req.kind, &req.sensor, req.duration_s);
-                if a.applied {
-                    tracing::info!(
-                        "fault {} {} on {} for {} s: from sim {} ns to {} ns (scensim #198)",
-                        req.id,
-                        req.kind,
-                        req.sensor,
-                        req.duration_s,
-                        a.onset_sim_ns,
-                        a.end_sim_ns
-                    );
-                } else {
-                    tracing::warn!("fault {} refused: {} (scensim #198)", req.id, a.reason);
-                }
-                Fault_Response {
-                    applied: a.applied,
-                    reason: a.reason,
-                    onset_sim_ns: a.onset_sim_ns,
-                    end_sim_ns: a.end_sim_ns,
-                }
-            },
+            move |req: Fault_Request| answer(&g, &req),
         )?;
         let done = node.create_publisher::<std_msgs::msg::String>(Self::DONE_TOPIC.reliable())?;
         tracing::info!(
-            "  Serving: {} (sensor faults; {} when one ends)",
+            "  Serving: {} (sensor and actuator faults; {} when one ends)",
             Self::SERVICE_NAME,
             Self::DONE_TOPIC
         );
@@ -253,12 +551,22 @@ impl FaultService {
     pub fn on_frame(&self, now_ns: i64) {
         self.gate.on_frame(now_ns);
         for d in self.gate.take_done() {
-            tracing::info!(
-                "fault {} on {} ended: {} measurement(s) dropped (scensim #198)",
-                d.id,
-                d.sensor,
-                d.affected
-            );
+            match &d.actuator {
+                None => tracing::info!(
+                    "fault {} on {} ended: {} measurement(s) dropped (scensim #198)",
+                    d.id,
+                    d.sensor,
+                    d.affected
+                ),
+                Some(a) => tracing::info!(
+                    "fault {} {} on {} ended: {} frame(s), as {} (scensim #196)",
+                    d.id,
+                    a.kind,
+                    d.sensor,
+                    d.affected,
+                    a.approximation
+                ),
+            }
             if let Err(e) = self.done.publish(&std_msgs::msg::String {
                 data: done_json(&d),
             }) {
