@@ -169,6 +169,28 @@ impl SteerDynamics {
     }
 }
 
+/// CARLA's own wheel slew, deg/s of tire angle (measured, above): the rate limit a
+/// steer_assist_loss scales when acb's own is off (scensim #196).
+const CARLA_STEER_SLEW_DEG_S: f32 = 150.0;
+
+/// The steering dynamics under a steer_assist_loss at `rate` (scensim #196): the rate limit
+/// times `rate`, CARLA's slew standing in for a limit that is off; the lag as it is. None:
+/// the dynamics unchanged.
+fn faulted_steer_dynamics(dynamics: &SteerDynamics, rate: Option<f32>) -> SteerDynamics {
+    let Some(rate) = rate else {
+        return *dynamics;
+    };
+    let limit = if dynamics.rate_limit > 0.0 {
+        dynamics.rate_limit
+    } else {
+        CARLA_STEER_SLEW_DEG_S.to_radians()
+    };
+    SteerDynamics {
+        rate_limit: limit * rate,
+        time_constant: dynamics.time_constant,
+    }
+}
+
 /// The longest gap integrated in one step. Commands arrive at ~30 Hz; a longer gap is a
 /// paused simulation or a new run, and integrating it whole would only jump to the target.
 const MAX_STEER_DYNAMICS_DT: f64 = 0.5;
@@ -1028,6 +1050,9 @@ pub struct VehicleControlBridge {
     /// spins the executor, so a command is stamped with the frame it arrived in and the
     /// watchdog compares like with like.
     frame_time: Arc<Mutex<f64>>,
+    /// The same frame's stamp, ns (BASE_NS included): the frame an actuator fault's window is
+    /// read at (scensim #196).
+    frame_ns: Arc<std::sync::atomic::AtomicI64>,
     /// apply_control_command with this bridge's settings: the main loop applies a lockstep
     /// frame's control through it (scensim #201)
     applier: Applier,
@@ -1080,6 +1105,7 @@ impl VehicleControlBridge {
         control_cmd_timeout_s: f64,
         pedal_lags: crate::pedal_lag::Lags,
         lockstep: Option<Lockstep>,
+        faults: Arc<crate::fault_gate::FaultGate>,
     ) -> Result<Self> {
         let (lockstep, sync) = match lockstep {
             Some((q, c)) => (Some(q), Some(c)),
@@ -1118,6 +1144,7 @@ impl VehicleControlBridge {
         let stall = Arc::new(Mutex::new(StallWatch::default()));
         let watchdog = Arc::new(Mutex::new(CommandWatchdog::new(control_cmd_timeout_s)));
         let frame_time = Arc::new(Mutex::new(0.0_f64));
+        let frame_ns = Arc::new(std::sync::atomic::AtomicI64::new(0));
 
         // Create control command subscriber (Autoware 1.5.0 uses Control message)
         let vehicle_for_control = vehicle.clone();
@@ -1145,6 +1172,7 @@ impl VehicleControlBridge {
         let frame_time_for_control = frame_time.clone();
         let vehicle_for_recovery = vehicle.clone();
         let state_for_recovery = state.clone();
+        let frame_ns_for_control = frame_ns.clone();
         let applier: Applier = Arc::new(
             move |received: std::time::Instant,
                   msg: &autoware_control_msgs::msg::Control,
@@ -1161,6 +1189,8 @@ impl VehicleControlBridge {
                     &stall_for_control,
                     &pedal_lag,
                     &first_gear,
+                    &faults,
+                    frame_ns_for_control.load(std::sync::atomic::Ordering::Relaxed),
                     received,
                     crate::utils::ros_time_now_secs(&node_for_clock),
                     msg,
@@ -1408,6 +1438,7 @@ impl VehicleControlBridge {
             manual_driver: std::cell::RefCell::new(ManualDriver::default()),
             watchdog,
             frame_time,
+            frame_ns,
         })
     }
 
@@ -1577,6 +1608,8 @@ impl VehicleControlBridge {
         stall: &Mutex<StallWatch>,
         pedal_lag: &Mutex<crate::pedal_lag::PedalLag>,
         first_gear: &Mutex<FirstGear>,
+        faults: &crate::fault_gate::FaultGate,
+        frame_ns: i64,
         received: std::time::Instant,
         now_sim_s: f64,
         cmd: &autoware_control_msgs::msg::Control,
@@ -1601,8 +1634,11 @@ impl VehicleControlBridge {
             if asks_for_motion(cmd.longitudinal.velocity as f64, accel as f64) {
                 state.motion_commanded = true;
             }
+            // a steer_assist_loss (scensim #196) slows the actuator
+            let dynamics =
+                faulted_steer_dynamics(steer_dynamics, faults.steer_rate_factor(frame_ns));
             let tire_angle = steer_dynamics_step(
-                steer_dynamics,
+                &dynamics,
                 state.steer_actuator,
                 cmd.lateral.steering_tire_angle,
                 now_sim_s,
@@ -1658,7 +1694,6 @@ impl VehicleControlBridge {
                 );
             }
             control.steer = steer;
-            sent_steer = Some(steer);
 
             // Longitudinal: acceleration (m/s²) → throttle or brake (0 to 1), through the
             // measured pedal maps when they are available. The fallback divides by a single
@@ -1694,6 +1729,7 @@ impl VehicleControlBridge {
                 // Once stopped, hold with the handbrake -- CARLA's automatic transmission
                 // idle-creeps at zero throttle, and an emergency stop that creeps is not one.
                 control.hand_brake = speed < 0.1;
+                Self::fault_control(faults, frame_ns, &mut control);
                 let sent_at = crate::apply_trace::mono_ns();
                 Self::send_control(v, &control, sync)?;
                 crate::apply_trace::applied(sent_at, Some(&control));
@@ -1794,6 +1830,9 @@ impl VehicleControlBridge {
 
             // The two stages the bridge owns: turning the command into a CARLA control, and
             // the RPC that delivers it. Recorded rather than inferred -- see control_trace.
+            // Actuator faults (scensim #196), on what is about to be sent.
+            Self::fault_control(faults, frame_ns, &mut control);
+            sent_steer = Some(control.steer);
             let converted = std::time::Instant::now();
             let sent_at = crate::apply_trace::mono_ns();
             Self::send_control(v, &control, sync)?;
@@ -2065,6 +2104,24 @@ impl VehicleControlBridge {
         Ok(())
     }
 
+    /// The actuator faults in force at the frame `frame_ns` on a control about to be sent
+    /// (scensim #196); with none, the control as it was, bit for bit.
+    fn fault_control(
+        faults: &crate::fault_gate::FaultGate,
+        frame_ns: i64,
+        control: &mut VehicleControl,
+    ) {
+        let mut pedals = crate::fault_gate::Pedals {
+            throttle: control.throttle,
+            brake: control.brake,
+            steer: control.steer,
+        };
+        faults.on_control(frame_ns, &mut pedals);
+        control.throttle = pedals.throttle;
+        control.brake = pedals.brake;
+        control.steer = pedals.steer;
+    }
+
     /// LibCarla's async apply, or, in lockstep, a synchronous batch through `sync`, so the
     /// server holds the control when this returns (scensim #201).
     fn send_control(
@@ -2109,6 +2166,10 @@ impl VehicleControlBridge {
     /// spin is stamped with this frame (docs/issues/024).
     pub fn set_frame_time(&self, stamp: &builtin_interfaces::msg::Time) {
         *self.frame_time.lock().unwrap() = stamp.sec as f64 + stamp.nanosec as f64 * 1e-9;
+        self.frame_ns.store(
+            crate::fault_gate::stamp_ns(stamp),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// The command watchdog, once per frame after the executor has been spun.

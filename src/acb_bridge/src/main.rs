@@ -1824,6 +1824,7 @@ fn main() -> Result<()> {
             lockstep
                 .as_ref()
                 .map(|l| (l.queue.clone(), l.client.clone())),
+            faults.clone(),
         )?;
         tracing::info!("Vehicle control bridge created");
 
