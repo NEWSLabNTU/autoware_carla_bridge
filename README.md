@@ -224,6 +224,7 @@ from anywhere while the stack runs ends it.
 | Camera | `sensor.camera.rgb`     | `/sensing/camera/*/image_raw`   | Image + CameraInfo                        |
 | IMU    | `sensor.other.imu`      | `/sensing/imu/*/imu_raw`        | Imu                                       |
 | GNSS   | `sensor.other.gnss`     | `/sensing/gnss/*/nav_sat_fix`   | NavSatFix                                 |
+| Radar  | `sensor.other.radar`    | `/sensing/radar/*/scan`         | radar_msgs/RadarScan                      |
 
 The lidar's points carry their beam as `channel` (0 the top beam: CARLA spaces the beams
 evenly over the vertical field of view, so it is the point's elevation) and an intensity.
@@ -233,6 +234,11 @@ incidence, 0-255: road ~2, a car 12 m ahead ~75 at the median. The ray-cast lida
 intensity (kept for a `ray_cast` lidar) is only the atmosphere's attenuation by range, 255
 everywhere with none, which TransFusion cannot see in. A semantic lidar without
 `intensity`, or `intensity` on another sensor, is refused at start.
+
+A radar scan goes out every sensor frame, with no returns when nothing is in view. Azimuth is
+positive to the left and a closing target's `doppler_velocity` is negative; `amplitude` is 0,
+CARLA gives none. The velocity is the hit actor's physics body's, so an actor posed each frame
+with physics off (scensim's `npc_motion: kinematic`) always reads 0. No shipped car has a radar.
 
 The traffic light camera (`camera6`) is not spawned while traffic lights are fusion-only
 (`traffic_light_fusion_only:=true`, the default); signals then come from CARLA's lights over

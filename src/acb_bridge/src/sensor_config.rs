@@ -253,8 +253,6 @@ pub enum SensorType {
     SemanticLidar,
     Gnss,
     Imu,
-    /// Radar sensor support - planned for future phases
-    #[allow(dead_code)]
     Radar,
     /// A blueprint this bridge does not know how to publish.
     ///

@@ -19,6 +19,7 @@
   <depend>geometry_msgs</depend>
   <depend>sensor_msgs</depend>
   <depend>nav_msgs</depend>
+  <depend>radar_msgs</depend>
   <depend>tf2_msgs</depend>
   <depend>autoware_adapi_v1_msgs</depend>
   <depend>autoware_control_msgs</depend>
