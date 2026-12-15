@@ -1263,32 +1263,42 @@ fn main() -> Result<()> {
 
     tracing::info!("Autoware detected!");
 
-    // === Step 4: Wait for TF transforms to be fully received ===
-    tracing::info!("Waiting for TF transforms to be received...");
+    // === Step 4: Load vehicle configuration (sensor definitions) ===
+    tracing::info!(
+        "Loading vehicle configuration from: {}",
+        params.vehicle_config
+    );
+    let mut vehicle_config = sensor_config::VehicleConfig::from_file(&params.vehicle_config)?;
+
+    // === Step 5: Wait for the mount of every sensor to spawn ===
+    // By name, not by count: a car with one sensor has one transform, and waiting for more
+    // attached it 10 s late.
+    let wanted = vehicle_config.enabled_links(&params.disabled_sensors);
+    tracing::info!("Waiting for the TF of {wanted:?}...");
     let tf_start_time = std::time::Instant::now();
     let tf_timeout = Duration::from_secs(10);
-    let min_transforms = 4;
 
     loop {
         executor.spin(rclrs::SpinOptions::spin_once().timeout(Duration::from_millis(100)));
 
-        let tf_count = autoware.get_tf_buffer().get_all_frames().len();
-        if tf_count >= min_transforms {
-            tracing::info!("TF transforms ready: {} frames available", tf_count);
-            let frames = autoware.get_tf_buffer().get_all_frames();
-            tracing::debug!("Available TF frames: {:?}", frames);
+        let missing: Vec<&String> = wanted
+            .iter()
+            .filter(|link| {
+                autoware
+                    .get_tf_buffer()
+                    .lookup_transform("base_link", link)
+                    .is_err()
+            })
+            .collect();
+        if missing.is_empty() {
+            tracing::info!("TF ready: every sensor's mount is known");
             break;
         }
 
         if tf_start_time.elapsed() >= tf_timeout {
             tracing::warn!(
-                "TF timeout after {:?}: only {} transforms received (need at least {})",
-                tf_timeout,
-                tf_count,
-                min_transforms
-            );
-            tracing::warn!(
-                "Available frames: {:?}",
+                "TF timeout after {tf_timeout:?}: no transform from base_link to {missing:?}; \
+                 available frames: {:?}",
                 autoware.get_tf_buffer().get_all_frames()
             );
             break;
@@ -1298,26 +1308,12 @@ fn main() -> Result<()> {
             tracing::info!("Shutdown requested while waiting for TF");
             return Ok(());
         }
-
-        if tf_start_time.elapsed().as_secs().is_multiple_of(2) {
-            tracing::debug!(
-                "Waiting for TF... {} transforms (need {})",
-                tf_count,
-                min_transforms
-            );
-        }
     }
 
     // Drift exits so far on this CARLA server (vehicle_physics::DriftLedger).
     let drift_ledger =
         vehicle_physics::DriftLedger::for_server(&params.carla_address, params.carla_port);
 
-    // === Step 5: Load vehicle configuration (sensor definitions) ===
-    tracing::info!(
-        "Loading vehicle configuration from: {}",
-        params.vehicle_config
-    );
-    let mut vehicle_config = sensor_config::VehicleConfig::from_file(&params.vehicle_config)?;
     check_spec_hash(&vehicle_config.spec_hash, &params.autoware_spec_hash_file);
     // Sensor faults (scensim #198): one gate and its service for the node's lifetime, by the
     // spec's sensor ids (carla_sensors.yaml's id)
