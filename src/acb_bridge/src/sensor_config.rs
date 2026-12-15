@@ -158,6 +158,16 @@ impl VehicleConfig {
             .collect()
     }
 
+    /// The links of the sensors to spawn: all but those `disabled` (comma-separated) names.
+    pub fn enabled_links(&self, disabled: &str) -> Vec<String> {
+        let disabled: Vec<&str> = disabled.split(',').map(str::trim).collect();
+        self.sensors
+            .keys()
+            .filter(|link| !disabled.contains(&link.as_str()))
+            .cloned()
+            .collect()
+    }
+
     /// Load configuration from a YAML file
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
@@ -322,6 +332,15 @@ mod tests {
         let r = &top.intensity.as_ref().unwrap().reflectance;
         assert_eq!(r.len(), 29, "CARLA 0.9.16's tags");
         assert!(r[1] < 10.0 && r[14] > 50.0, "road dark, car bright: {r:?}");
+    }
+
+    #[test]
+    fn the_links_waited_for_are_the_sensors_not_disabled() {
+        let c = VehicleConfig::from_file(shipped()).unwrap();
+        let mut links = c.enabled_links(" camera6/camera_link, ");
+        links.sort();
+        assert_eq!(links, ["gnss_link", "imu_link", "top"]);
+        assert_eq!(c.enabled_links("").len(), 4);
     }
 
     #[test]
