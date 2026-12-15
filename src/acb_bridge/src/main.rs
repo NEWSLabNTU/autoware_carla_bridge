@@ -62,12 +62,7 @@ fn bridge_sensor_type(
         ConfigType::SemanticLidar => Some(bridge::sensor_bridge::SensorType::LidarRayCastSemantic),
         ConfigType::Imu => Some(bridge::sensor_bridge::SensorType::Imu),
         ConfigType::Gnss => Some(bridge::sensor_bridge::SensorType::Gnss),
-        ConfigType::Radar => {
-            tracing::warn!(
-                "Radar sensor '{link_name}' is not supported yet; it will publish nothing"
-            );
-            None
-        }
+        ConfigType::Radar => Some(bridge::sensor_bridge::SensorType::Radar),
         ConfigType::Unsupported => {
             tracing::warn!(
                 "Sensor '{link_name}' has a blueprint this bridge does not recognise; it will \

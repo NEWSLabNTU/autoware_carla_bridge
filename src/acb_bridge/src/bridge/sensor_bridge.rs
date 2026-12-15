@@ -5,7 +5,7 @@ use carla::{
     client::{ActorBase, Sensor},
     sensor::data::{
         Color, GnssMeasurement, Image as CarlaImage, ImuMeasurement, LidarMeasurement,
-        SemanticLidarMeasurement,
+        RadarMeasurement, SemanticLidarMeasurement,
     },
     // `SensorDataBase` gives `SensorData::timestamp()`, the CARLA frame time the measurement
     // was taken at. `SimClock::stamp` adds BASE_NS and nothing else, so the stamp
@@ -18,6 +18,7 @@ use rclrs::IntoPrimitiveOptions;
 use super::{
     actor_bridge::{ActorBridge, BridgeType},
     lidar_model::{Beams, Reflectance},
+    radar_model::radar_return,
 };
 use crate::{
     autoware::Autoware,
@@ -94,6 +95,7 @@ pub enum SensorType {
     LidarRayCastSemantic,
     Imu,
     Gnss,
+    Radar,
     Collision,
     NotSupport,
 }
@@ -108,6 +110,7 @@ impl FromStr for SensorType {
             "sensor.lidar.ray_cast_semantic" => SensorType::LidarRayCastSemantic,
             "sensor.other.imu" => SensorType::Imu,
             "sensor.other.gnss" => SensorType::Gnss,
+            "sensor.other.radar" => SensorType::Radar,
             "sensor.other.collision" => SensorType::Collision,
             _ => SensorType::NotSupport,
         })
@@ -215,6 +218,16 @@ impl SensorBridge {
                     faults.clone(),
                     gnss_noise,
                     gnss_geo,
+                )?;
+            }
+            SensorType::Radar => {
+                register_radar(
+                    node.clone(),
+                    &actor,
+                    key_list,
+                    &sensor_name,
+                    clock.clone(),
+                    faults.clone(),
                 )?;
             }
             SensorType::Collision => {
@@ -491,6 +504,52 @@ fn register_imu(
     Ok(())
 }
 
+fn register_radar(
+    node: Arc<rclrs::Node>,
+    actor: &Sensor,
+    key_list: Option<Vec<String>>,
+    frame_id: &str,
+    clock: crate::clock::SimClock,
+    faults: Arc<crate::fault_gate::FaultGate>,
+) -> Result<()> {
+    let fault_key = frame_id.to_string();
+    let key_list = key_list.ok_or(BridgeError::CarlaIssue("No sensor exists"))?;
+    let topic = key_list[0].clone();
+
+    let publisher = Arc::new(
+        node.create_publisher::<radar_msgs::msg::RadarScan>(topic.as_str().sensor_data_qos())?,
+    );
+
+    // Clone frame_id for closure
+    let frame_id = frame_id.to_string();
+
+    actor.listen(move |data| {
+        // a sensor fault (scensim #198): the measurement goes out only if the gate lets it
+        if !faults.pass(
+            &fault_key,
+            crate::fault_gate::stamp_ns(&clock.stamp(data.timestamp())),
+        ) {
+            return;
+        }
+        // The CARLA frame time of the measurement, plus BASE_NS: the same value
+        // as that frame's `/clock`.
+        let header = std_msgs::msg::Header {
+            stamp: clock.stamp(data.timestamp()),
+            frame_id: frame_id.clone(),
+        };
+
+        if let Ok(measure) = data.try_into() {
+            if let Err(e) = publish_radar(&publisher, header, measure) {
+                tracing::error!("Failed to publish radar data: {e:?}");
+            }
+        } else {
+            tracing::error!("Failed to transform radar data");
+        }
+    })?;
+
+    Ok(())
+}
+
 /// The receiver's orientation (GnssInsOrientationStamped), where the kit's gnss_poser reads it.
 pub const INS_TOPIC: &str = "/autoware_orientation";
 
@@ -748,6 +807,31 @@ fn publish_points(
     Ok(())
 }
 
+/// A scan goes out with no returns too: nothing in view is not a dead radar.
+fn publish_radar(
+    publisher: &Arc<rclrs::Publisher<radar_msgs::msg::RadarScan>>,
+    header: std_msgs::msg::Header,
+    measure: RadarMeasurement,
+) -> Result<()> {
+    let returns = measure
+        .as_slice()
+        .iter()
+        .map(|d| {
+            let [range, azimuth, elevation, doppler_velocity, amplitude] =
+                radar_return(d.depth, d.azimuth, d.altitude, d.velocity);
+            radar_msgs::msg::RadarReturn {
+                range,
+                azimuth,
+                elevation,
+                doppler_velocity,
+                amplitude,
+            }
+        })
+        .collect();
+    publisher.publish(&radar_msgs::msg::RadarScan { header, returns })?;
+    Ok(())
+}
+
 /// Convert CARLA's compass heading to a ROS yaw in the map frame.
 ///
 /// CARLA's IMU reports `compass` in radians measured **clockwise from north**. The map
@@ -839,6 +923,12 @@ fn publish_gnss(
 mod tests {
     use super::*;
     use std::f32::consts::{FRAC_PI_2, PI};
+
+    #[test]
+    fn carlas_radar_blueprint_is_a_radar() {
+        let t: SensorType = "sensor.other.radar".parse().unwrap();
+        assert_eq!(t, SensorType::Radar);
+    }
 
     /// Regression guard for issue 001. The old `compass.atan2(-compass)` returned
     /// `3*pi/4` for every positive reading, so all three of these collapsed to one value.

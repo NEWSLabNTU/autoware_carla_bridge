@@ -171,6 +171,7 @@ pub struct Autoware {
     pub list_lidar: HashMap<String, String>,
     pub list_lidar_semantics: HashMap<String, String>,
     pub list_gnss: HashMap<String, String>,
+    pub list_radar: HashMap<String, String>,
     pub list_imu: HashMap<String, String>,
 }
 
@@ -352,6 +353,7 @@ impl Autoware {
             list_lidar: HashMap::new(),
             list_lidar_semantics: HashMap::new(),
             list_gnss: HashMap::new(),
+            list_radar: HashMap::new(),
             list_imu: HashMap::new(),
         })
     }
@@ -400,6 +402,10 @@ impl Autoware {
                 let gnss_key = format!("sensing/gnss/{sensor_name}/nav_sat_fix");
                 self.list_gnss.insert(sensor_name.clone(), gnss_key);
             }
+            SensorType::Radar => {
+                let radar_key = format!("sensing/radar/{sensor_name}/scan");
+                self.list_radar.insert(sensor_name.clone(), radar_key);
+            }
             SensorType::NotSupport => {}
         }
     }
@@ -440,6 +446,12 @@ impl Autoware {
                 let gnss_key = self.list_gnss.get(sensor_name);
                 if let Some(gnss_key) = gnss_key {
                     return Some(vec![gnss_key.to_owned()]);
+                }
+            }
+            SensorType::Radar => {
+                let radar_key = self.list_radar.get(sensor_name);
+                if let Some(radar_key) = radar_key {
+                    return Some(vec![radar_key.to_owned()]);
                 }
             }
             SensorType::NotSupport => {}
