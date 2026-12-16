@@ -1072,11 +1072,15 @@ pub type Lockstep = (Arc<Mutex<LockstepQueue>>, Arc<Mutex<carla::client::Client>
 
 /// apply_control_command with the bridge's settings bound: the arrival instant, the command,
 /// and the client a lockstep apply goes through synchronously (None: LibCarla's async apply).
+/// Applies one control: when it was received, the message, the client to apply it through
+/// synchronously (lockstep), and the stamp of the frame it is applied on (lockstep; `None`
+/// free-running), which the pedal lag steps on (scensim #201).
 type Applier = Arc<
     dyn Fn(
             std::time::Instant,
             &autoware_control_msgs::msg::Control,
             Option<&Mutex<carla::client::Client>>,
+            Option<i64>,
         ) -> Result<()>
         + Send
         + Sync,
@@ -1176,7 +1180,8 @@ impl VehicleControlBridge {
         let applier: Applier = Arc::new(
             move |received: std::time::Instant,
                   msg: &autoware_control_msgs::msg::Control,
-                  sync: Option<&Mutex<carla::client::Client>>| {
+                  sync: Option<&Mutex<carla::client::Client>>,
+                  frame_stamp_ns: Option<i64>| {
                 Self::apply_control_command(
                     &vehicle_for_control,
                     &state_for_control,
@@ -1192,7 +1197,15 @@ impl VehicleControlBridge {
                     &faults,
                     frame_ns_for_control.load(std::sync::atomic::Ordering::Relaxed),
                     received,
-                    crate::utils::ros_time_now_secs(&node_for_clock),
+                    {
+                        let clock_s = crate::utils::ros_time_now_secs(&node_for_clock);
+                        // the actuators step on the frame's stamp in lockstep, on /clock
+                        // free-running (scensim #201); the trace's age stays on /clock
+                        (
+                            crate::pedal_lag::lag_time_s(frame_stamp_ns, || clock_s),
+                            clock_s,
+                        )
+                    },
                     msg,
                     sync,
                 )
@@ -1234,7 +1247,7 @@ impl VehicleControlBridge {
                     q.lock().unwrap().push(stamp, (received, msg));
                     return;
                 }
-                if let Err(e) = applier_for_control(received, &msg, None) {
+                if let Err(e) = applier_for_control(received, &msg, None, None) {
                     tracing::error!("Failed to apply control command: {}", e);
                 }
             },
@@ -1611,7 +1624,9 @@ impl VehicleControlBridge {
         faults: &crate::fault_gate::FaultGate,
         frame_ns: i64,
         received: std::time::Instant,
-        now_sim_s: f64,
+        // the time the pedal lag and the steering actuator step on (the frame's stamp in
+        // lockstep, scensim #201), and /clock, which the trace measures a command's age on
+        (actuator_s, now_sim_s): (f64, f64),
         cmd: &autoware_control_msgs::msg::Control,
         sync: Option<&Mutex<carla::client::Client>>,
     ) -> Result<()> {
@@ -1641,9 +1656,9 @@ impl VehicleControlBridge {
                 &dynamics,
                 state.steer_actuator,
                 cmd.lateral.steering_tire_angle,
-                now_sim_s,
+                actuator_s,
             );
-            state.steer_actuator = Some((tire_angle, now_sim_s));
+            state.steer_actuator = Some((tire_angle, actuator_s));
             (*state, tire_angle, motion_before)
         };
         let (applied, tire_angle, motion_before) = applied;
@@ -1802,7 +1817,7 @@ impl VehicleControlBridge {
                 pedal_lag
                     .lock()
                     .unwrap()
-                    .step(control.throttle, control.brake, now_sim_s);
+                    .step(control.throttle, control.brake, actuator_s);
             control.throttle = throttle;
             control.brake = brake;
 
@@ -2158,7 +2173,10 @@ impl VehicleControlBridge {
         if self.mode.is_manual() {
             return Ok(());
         }
-        (self.applier)(received, msg, self.sync.as_deref())
+        // Applied on the frame its stamp names (`answer_frame` takes it by that stamp): the
+        // pedal lag steps on it, not on /clock (scensim #201).
+        let frame_stamp_ns = crate::pilot_lockstep::stamp_ns(&msg.stamp);
+        (self.applier)(received, msg, self.sync.as_deref(), Some(frame_stamp_ns))
     }
 
     /// Tell the command path which frame is being processed. Called by the main loop with
