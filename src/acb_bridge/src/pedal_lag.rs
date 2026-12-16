@@ -102,9 +102,58 @@ impl PedalLag {
     }
 }
 
+/// The time the filter steps on for one command (scensim #201). In lockstep the command is
+/// the one stamped for frame k and is applied on frame k, so the lag steps on that stamp
+/// (`frame_stamp_ns`, the frame's ROS time): the same commands on the same frames give the
+/// same pedals, whatever `/clock` reads when the callback runs. Free-running (`None`) it
+/// steps on the node's `/clock`, read by `clock_s`.
+pub fn lag_time_s(frame_stamp_ns: Option<i64>, clock_s: impl FnOnce() -> f64) -> f64 {
+    match frame_stamp_ns {
+        // seconds and nanoseconds apart, as a stamp's `sec + nanosec / 1e9` elsewhere here
+        Some(ns) => ns.div_euclid(1_000_000_000) as f64 + ns.rem_euclid(1_000_000_000) as f64 / 1e9,
+        None => clock_s(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_lockstep_the_lag_steps_on_the_frame_stamp_not_the_clock() {
+        // 1000 s + 0.25 s, as a frame's ROS stamp (BASE_NS + elapsed)
+        let stamp = 1_000_250_000_000_i64;
+        let t = lag_time_s(Some(stamp), || 999.0);
+        assert_eq!(t, 1000.25);
+    }
+
+    #[test]
+    fn free_running_the_lag_steps_on_the_clock() {
+        assert_eq!(lag_time_s(None, || 1000.3), 1000.3);
+    }
+
+    #[test]
+    fn the_same_commands_on_the_same_frames_give_the_same_pedals_whatever_the_clock_reads() {
+        // scensim #201's rerun: frame 0 at full lagged throttle, then the pilot lets go; the
+        // decay differed between repeats because each step read /clock at callback time.
+        let frames: Vec<i64> = (0..6).map(|k| 1_000_000_000_000 + k * 50_000_000).collect();
+        let cmd = |k: usize| if k == 0 { 0.4_f32 } else { 0.0 };
+        let run = |jitter: &[f64]| {
+            let mut f = PedalLag::new(SPEC);
+            f.step(0.4, 0.0, 999.0);
+            frames
+                .iter()
+                .enumerate()
+                .map(|(k, &ns)| {
+                    let clock = ns as f64 / 1e9 + jitter[k];
+                    f.step(cmd(k), 0.0, lag_time_s(Some(ns), || clock)).0
+                })
+                .collect::<Vec<f32>>()
+        };
+        let a = run(&[0.0, 0.013, -0.004, 0.021, 0.0, -0.009]);
+        let b = run(&[0.017, -0.006, 0.0, 0.002, 0.03, 0.011]);
+        assert_eq!(a, b);
+    }
 
     const SPEC: Lags = Lags {
         brake_dead_time: 0.08,
