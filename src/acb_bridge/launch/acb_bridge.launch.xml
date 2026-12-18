@@ -54,7 +54,7 @@
        description="the receiver's heading error (yaw), deg; /autoware_orientation (L1b)"/>
   <arg name="gnss_noise_attitude_stddev_deg" default="0.05" description="its roll and pitch error, deg"/>
   <arg name="gnss_noise_seed" default="-1"
-       description="an integer >= 0 replays the fixes; -1 draws a seed, logged"/>
+       description="an integer >= 0 replays the fixes; -1 draws a seed, logged. Read again at each GNSS registration (scensim #148): set it while acb runs (ros2 param set) before the hero spawns"/>
   <!-- scensim issue 195: a debug option, never an evaluation of localization (scensim's
        direct_localization marks the run): CARLA's true pose on the pose estimator's topic.
        The autopilot must run without its own estimator (Autoware: the profile's ndt:=none). -->

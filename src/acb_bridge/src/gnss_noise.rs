@@ -75,14 +75,27 @@ impl GnssNoiseSettings {
         }
     }
 
-    /// These settings with the seed fixed: a fresh one drawn now when there is none, so
-    /// every receiver this process makes (a respawned hero's too) draws the same stream.
+    /// These settings with the seed fixed: a fresh one drawn now when there is none. This is
+    /// the process's seed, which a receiver takes when `gnss_noise_seed` is -1 at its
+    /// registration (`at_registration`).
     pub fn with_seed(&self) -> Self {
         let mut s = self.clone();
         if s.seed.is_none() {
             s.seed = Some(fresh_seed());
         }
         s
+    }
+
+    /// The settings a GNSS receiver registered now takes (scensim #148): the seed
+    /// `gnss_noise_seed` holds at this moment, read at every registration (every hero's
+    /// spawn), so a run sets it before its ego spawns and gets that seed's fixes; -1 keeps
+    /// the process's seed (`with_seed`'s). Each receiver logs the seed it took.
+    pub fn at_registration(&self, gnss_noise_seed: i64) -> Result<Self, String> {
+        let mut s = self.clone();
+        if let Some(seed) = Self::seed_from_param(gnss_noise_seed)? {
+            s.seed = Some(seed);
+        }
+        Ok(s)
     }
 }
 
@@ -424,6 +437,30 @@ mod tests {
         };
         assert_eq!(draws(s(42), 50), draws(s(42), 50));
         assert_ne!(draws(s(42), 50), draws(s(43), 50));
+    }
+
+    #[test]
+    fn a_registration_takes_the_seed_the_parameter_holds_then() {
+        // scensim #148: a run sets gnss_noise_seed before its ego spawns, and the receiver
+        // registered then draws that seed's stream; -1 keeps the process's own seed
+        let started = GnssNoiseSettings {
+            seed: Some(5),
+            ..settings()
+        };
+        let a = started.at_registration(11).unwrap();
+        let b = started.at_registration(12).unwrap();
+        assert_eq!(a.seed, Some(11));
+        assert_eq!(GnssNoise::new(&a).seed(), 11);
+        assert_ne!(draws(a.clone(), 20), draws(b, 20));
+        assert_eq!(
+            draws(a, 20),
+            draws(started.at_registration(11).unwrap(), 20)
+        );
+        assert_eq!(started.at_registration(-1).unwrap().seed, Some(5));
+        assert!(started
+            .at_registration(-2)
+            .unwrap_err()
+            .contains("gnss_noise_seed"));
     }
 
     #[test]
