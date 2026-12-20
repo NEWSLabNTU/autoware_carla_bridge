@@ -680,3 +680,71 @@ fn a_sensor_faults_done_record_is_unchanged() {
     let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
     assert_eq!(keys, ["affected", "id", "sensor"]);
 }
+
+// --- scensim #363: half a frame of tolerance at an actuator window's end -------------------
+
+/// Frames 0..=n stamped as CARLA stamps them in a long run: one step plus `drift_ns` each
+/// (`elapsed_seconds` gains about 1 ns a frame); the fault was asked at frame 0.
+fn run_drifting(g: &FaultGate, n: i64, drift_ns: i64) -> Vec<Pedals> {
+    (0..=n)
+        .map(|k| {
+            let at = BASE + k * (FRAME + drift_ns);
+            g.on_frame(at);
+            let mut p = pedals(0.8, 0.5, 0.0);
+            g.on_control(at, &mut p);
+            p
+        })
+        .collect()
+}
+
+fn affected_after(g: &FaultGate, last_ns: i64) -> u64 {
+    g.on_frame(last_ns + GRACE + FRAME);
+    let done = g.take_done();
+    assert_eq!(done.len(), 1, "the fault is done");
+    done[0].affected
+}
+
+const GRACE: i64 = acb_bridge::fault_gate::GRACE_NS;
+
+#[test]
+fn a_drifting_clock_keeps_the_windows_last_frame() {
+    for (duration_s, frames) in [(2.0, 40_i64), (8.0, 160)] {
+        let g = faulted("drive_loss", "drive", duration_s, 0.0);
+        let out = run_drifting(&g, frames + 2, 1);
+        for (k, p) in out.iter().enumerate() {
+            let inside = (1..=frames as usize).contains(&k);
+            assert_eq!(p.throttle, if inside { 0.0 } else { 0.8 }, "{duration_s} s, frame {k}");
+        }
+        let last = BASE + (frames + 2) * (FRAME + 1);
+        assert_eq!(affected_after(&g, last), frames as u64, "{duration_s} s at 20 Hz");
+    }
+}
+
+#[test]
+fn a_frame_a_full_step_past_the_end_stays_out() {
+    // exact stamps: the frame at end + one step is outside; so is one at end + 0.6 steps
+    let g = faulted("drive_stuck", "drive", 2.0, 0.0);
+    run(&g, 40, |_| pedals(0.3, 0.0, 0.0));
+    let end = BASE + 2_000_000_000;
+    let mut p = pedals(0.9, 0.0, 0.0);
+    g.on_control(end + FRAME, &mut p);
+    assert_eq!(p.throttle, 0.9, "a full step past the end");
+    let mut p = pedals(0.9, 0.0, 0.0);
+    g.on_control(end + FRAME * 6 / 10, &mut p);
+    assert_eq!(p.throttle, 0.9, "0.6 of a step past the end");
+    let mut p = pedals(0.9, 0.0, 0.0);
+    g.on_control(end + FRAME / 2, &mut p);
+    assert_eq!(p.throttle, 0.3, "half a step past the end: still the window's");
+}
+
+#[test]
+fn the_onset_rule_is_unchanged() {
+    // the frame the fault was asked at is outside; the next one is the window's first
+    let g = faulted("drive_loss", "drive", 2.0, 0.0);
+    let mut p = pedals(0.8, 0.0, 0.0);
+    g.on_control(BASE, &mut p);
+    assert_eq!(p.throttle, 0.8, "the asking frame");
+    let mut p = pedals(0.8, 0.0, 0.0);
+    g.on_control(BASE + 1, &mut p);
+    assert_eq!(p.throttle, 0.0, "just after the onset");
+}
