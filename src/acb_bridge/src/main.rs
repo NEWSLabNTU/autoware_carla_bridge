@@ -2417,6 +2417,23 @@ mod tests {
         })
     }
 
+    /// A pass without a new CARLA frame serves ROS once, in one short slice (scensim #361). A
+    /// fault request blocks the scenario's step, so the world sends no frame until acb answers;
+    /// a frame-less pass that does not spin answers only after the caller has given up.
+    #[test]
+    fn a_frameless_pass_serves_ros_once_in_a_short_slice() {
+        let mut ticks = 0;
+        let mut polls = Vec::new();
+        for _ in 0..3 {
+            frameless_pass(&mut ticks, &mut |slice| polls.push(slice));
+        }
+        assert_eq!(ticks, 3);
+        assert_eq!(polls.len(), 3);
+        assert!(polls
+            .iter()
+            .all(|s| *s > Duration::ZERO && *s <= Duration::from_millis(5)));
+    }
+
     /// The idle pump spins in bounded slices and stops at its deadline: a wait with no
     /// vehicle keeps serving `/control/control_mode_request` without overrunning the wait.
     #[test]
