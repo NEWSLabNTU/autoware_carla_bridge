@@ -707,6 +707,20 @@ fn idle_spin_slice(remaining: Duration, max: Duration) -> Option<Duration> {
     }
 }
 
+/// How long a main-loop pass without a new CARLA frame serves ROS (scensim #361).
+const FRAMELESS_SPIN: Duration = Duration::from_millis(2);
+
+/// A main-loop pass without a new CARLA frame: count it, and serve ROS for one short slice.
+///
+/// A fault request (`/scensim/vehicle/fault`) blocks the scenario's step until it is answered,
+/// so in lockstep the world sends no frame while one waits. The executor used to spin only
+/// after a frame, so acb answered 3 s late, after the agent had given up, and every fault on
+/// CARLA was recorded as refused (scensim #361). `poll` is the executor's spin.
+fn frameless_pass(idle_ticks: &mut u64, poll: &mut dyn FnMut(Duration)) {
+    *idle_ticks += 1;
+    poll(FRAMELESS_SPIN);
+}
+
 /// The main loop's side of a lockstep frame (pilot_lockstep::Port): the 1 ms spin that runs
 /// the control callback, the synchronous apply, the gate's DONE.
 struct LockstepPort<'a> {
@@ -1964,10 +1978,13 @@ fn main() -> Result<()> {
 
             // Wait for the next CARLA frame. A frame that did not arrive is `Ok(None)`,
             // not an error -- see carla_tick.
-            let idle = |idle_ticks: &mut u64| {
-                // The simulation is paused, not broken. Log at a decreasing rate so a
-                // 120s Autoware startup does not bury everything else.
-                *idle_ticks += 1;
+            let mut idle = |idle_ticks: &mut u64| {
+                // The simulation is paused, not broken, or waits on a service acb serves
+                // (a fault request): serve ROS, then log at a decreasing rate so a 120s
+                // Autoware startup does not bury everything else.
+                frameless_pass(idle_ticks, &mut |slice| {
+                    executor.spin(rclrs::SpinOptions::default().timeout(slice));
+                });
                 if *idle_ticks == IDLE_TICKS_BEFORE_FIRST_LOG
                     || (*idle_ticks > IDLE_TICKS_BEFORE_FIRST_LOG
                         && idle_ticks.is_multiple_of(IDLE_TICK_LOG_INTERVAL))
