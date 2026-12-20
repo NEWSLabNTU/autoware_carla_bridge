@@ -157,6 +157,9 @@ pub struct FaultGate {
 #[derive(Default)]
 struct State {
     now_ns: Option<i64>,
+    /// The world's step, ns: the shortest interval seen between two frames (in synchronous
+    /// mode, the fixed step plus CARLA's drift of about 1 ns a frame); None before two frames.
+    step_ns: Option<i64>,
     active: BTreeMap<String, Active>,
     /// Actuator faults by target, apart from the sensors (`steering` is both a report and an
     /// actuator).
@@ -185,8 +188,13 @@ struct Actuator {
 }
 
 impl Actuator {
-    fn covers(&self, at_ns: i64) -> bool {
-        at_ns > self.onset && at_ns <= self.end
+    /// Whether the frame stamped `at_ns` is in the window. Its end has half a step of
+    /// tolerance (scensim #363): CARLA's stamps gain about 1 ns a frame, so a window's last
+    /// frame lands a few ns past `end` and was dropped (39 of 40 frames for 2 s). Keeping
+    /// frames up to half a step past the end counts round(duration / step) frames and still
+    /// leaves the frame a full step past it out. The onset is exact: the asking frame is out.
+    fn covers(&self, at_ns: i64, step_ns: Option<i64>) -> bool {
+        at_ns > self.onset && at_ns <= self.end + step_ns.unwrap_or(0) / 2
     }
 }
 
@@ -212,7 +220,12 @@ impl FaultGate {
     /// move to `take_done`.
     pub fn on_frame(&self, now_ns: i64) {
         let mut st = self.lock();
+        if let Some(prev) = st.now_ns.filter(|&p| now_ns > p) {
+            let d = now_ns - prev;
+            st.step_ns = Some(st.step_ns.map_or(d, |s| s.min(d)));
+        }
         st.now_ns = Some(now_ns);
+        let step = st.step_ns;
         let ended: Vec<String> = st
             .active
             .iter()
@@ -233,7 +246,7 @@ impl FaultGate {
         }
         // an actuator fault counts the frames of its window
         for a in st.actuators.values_mut() {
-            if a.covers(now_ns) {
+            if a.covers(now_ns, step) {
                 a.affected += 1;
             }
         }
@@ -401,8 +414,9 @@ impl FaultGate {
     /// With none in force the control is left untouched.
     pub fn on_control(&self, at_ns: i64, pedals: &mut Pedals) {
         let mut st = self.lock();
+        let step = st.step_ns;
         for a in st.actuators.values_mut() {
-            if !a.covers(at_ns) {
+            if !a.covers(at_ns, step) {
                 continue;
             }
             let remaining = a.value.unwrap_or(0.0) as f32;
@@ -423,7 +437,7 @@ impl FaultGate {
         let st = self.lock();
         st.actuators
             .values()
-            .find(|a| a.kind == "steer_assist_loss" && a.covers(at_ns))
+            .find(|a| a.kind == "steer_assist_loss" && a.covers(at_ns, st.step_ns))
             .and_then(|a| a.value)
             .map(|v| v as f32)
     }

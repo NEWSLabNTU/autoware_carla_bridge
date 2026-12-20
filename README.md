@@ -289,8 +289,12 @@ that sends none (ROS's 0.0) is never refused for it. A second fault on a target 
 faulted is refused. Sensor faults and actuator faults are kept apart, so the `steering` report
 and the `steering` actuator can each be faulted.
 
-The window is the sensor faults' window, read in frames. A control applied at a frame stamped
-in (t, t + duration] is faulted. A hold takes the value of the window's first control and
+The window is the sensor faults' window, read in frames, with half a step of tolerance at its
+end (scensim #363). A control applied at a frame stamped in (t, t + duration + step/2] is
+faulted, where step is the world's step: the shortest interval seen between two frames. CARLA's
+frame stamps gain about 1 ns a frame, so the window's last frame lands a few ns past
+t + duration; the tolerance keeps it, and a window covers round(duration / step) frames, while
+the frame a full step past the end stays out. The onset is exact. A hold takes the value of the window's first control and
 lets go on the first frame outside the window. `affected` counts the window's frames (30 for
 1.5 s at 20 Hz). In lockstep one control is applied per frame, so the window is exact. On the
 free path, controls arrive at Autoware's rate, not on frames, and CARLA keeps the last

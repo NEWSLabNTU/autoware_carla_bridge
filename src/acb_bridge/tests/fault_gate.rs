@@ -713,10 +713,18 @@ fn a_drifting_clock_keeps_the_windows_last_frame() {
         let out = run_drifting(&g, frames + 2, 1);
         for (k, p) in out.iter().enumerate() {
             let inside = (1..=frames as usize).contains(&k);
-            assert_eq!(p.throttle, if inside { 0.0 } else { 0.8 }, "{duration_s} s, frame {k}");
+            assert_eq!(
+                p.throttle,
+                if inside { 0.0 } else { 0.8 },
+                "{duration_s} s, frame {k}"
+            );
         }
         let last = BASE + (frames + 2) * (FRAME + 1);
-        assert_eq!(affected_after(&g, last), frames as u64, "{duration_s} s at 20 Hz");
+        assert_eq!(
+            affected_after(&g, last),
+            frames as u64,
+            "{duration_s} s at 20 Hz"
+        );
     }
 }
 
@@ -734,7 +742,10 @@ fn a_frame_a_full_step_past_the_end_stays_out() {
     assert_eq!(p.throttle, 0.9, "0.6 of a step past the end");
     let mut p = pedals(0.9, 0.0, 0.0);
     g.on_control(end + FRAME / 2, &mut p);
-    assert_eq!(p.throttle, 0.3, "half a step past the end: still the window's");
+    assert_eq!(
+        p.throttle, 0.3,
+        "half a step past the end: still the window's"
+    );
 }
 
 #[test]
