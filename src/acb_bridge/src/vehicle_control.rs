@@ -1053,6 +1053,10 @@ pub struct VehicleControlBridge {
     /// The same frame's stamp, ns (BASE_NS included): the frame an actuator fault's window is
     /// read at (scensim #196).
     frame_ns: Arc<std::sync::atomic::AtomicI64>,
+    /// The control last sent for Autoware, before any actuator fault (scensim #370): what
+    /// `resend_at_fault_edge` sends again when a fault's window starts or ends between
+    /// commands. None until the first, and after the watchdog or the manual driver sent one.
+    last_sent: Arc<Mutex<Option<VehicleControl>>>,
     /// apply_control_command with this bridge's settings: the main loop applies a lockstep
     /// frame's control through it (scensim #201)
     applier: Applier,
@@ -1060,6 +1064,19 @@ pub struct VehicleControlBridge {
     /// watchdog's stop and the manual driver's included, so none lands after the frame's
     /// answer; None: LibCarla's async apply
     sync: Option<Arc<Mutex<carla::client::Client>>>,
+}
+
+/// A copy of a control: VehicleControl is a plain C++ struct without Clone.
+fn copy_control(control: &VehicleControl) -> VehicleControl {
+    VehicleControl {
+        throttle: control.throttle,
+        steer: control.steer,
+        brake: control.brake,
+        hand_brake: control.hand_brake,
+        reverse: control.reverse,
+        manual_gear_shift: control.manual_gear_shift,
+        gear: control.gear,
+    }
 }
 
 /// Controls by the stamp of the frame they answer, with the instant each arrived.
@@ -1177,6 +1194,8 @@ impl VehicleControlBridge {
         let vehicle_for_recovery = vehicle.clone();
         let state_for_recovery = state.clone();
         let frame_ns_for_control = frame_ns.clone();
+        let last_sent: Arc<Mutex<Option<VehicleControl>>> = Arc::new(Mutex::new(None));
+        let last_sent_for_control = last_sent.clone();
         let applier: Applier = Arc::new(
             move |received: std::time::Instant,
                   msg: &autoware_control_msgs::msg::Control,
@@ -1195,6 +1214,7 @@ impl VehicleControlBridge {
                     &pedal_lag,
                     &first_gear,
                     &faults,
+                    &last_sent_for_control,
                     frame_ns_for_control.load(std::sync::atomic::Ordering::Relaxed),
                     received,
                     {
@@ -1452,6 +1472,7 @@ impl VehicleControlBridge {
             watchdog,
             frame_time,
             frame_ns,
+            last_sent,
         })
     }
 
@@ -1622,6 +1643,7 @@ impl VehicleControlBridge {
         pedal_lag: &Mutex<crate::pedal_lag::PedalLag>,
         first_gear: &Mutex<FirstGear>,
         faults: &crate::fault_gate::FaultGate,
+        last_sent: &Mutex<Option<VehicleControl>>,
         frame_ns: i64,
         received: std::time::Instant,
         // the time the pedal lag and the steering actuator step on (the frame's stamp in
@@ -1744,6 +1766,7 @@ impl VehicleControlBridge {
                 // Once stopped, hold with the handbrake -- CARLA's automatic transmission
                 // idle-creeps at zero throttle, and an emergency stop that creeps is not one.
                 control.hand_brake = speed < 0.1;
+                *last_sent.lock().unwrap() = Some(copy_control(&control));
                 Self::fault_control(faults, frame_ns, &mut control);
                 let sent_at = crate::apply_trace::mono_ns();
                 Self::send_control(v, &control, sync)?;
@@ -1845,7 +1868,9 @@ impl VehicleControlBridge {
 
             // The two stages the bridge owns: turning the command into a CARLA control, and
             // the RPC that delivers it. Recorded rather than inferred -- see control_trace.
-            // Actuator faults (scensim #196), on what is about to be sent.
+            // Actuator faults (scensim #196), on what is about to be sent; kept unfaulted for a
+            // resend at a window's edge (scensim #370).
+            *last_sent.lock().unwrap() = Some(copy_control(&control));
             Self::fault_control(faults, frame_ns, &mut control);
             sent_steer = Some(control.steer);
             let converted = std::time::Instant::now();
@@ -2073,6 +2098,8 @@ impl VehicleControlBridge {
             },
         };
         let stopped = target < HANDBRAKE_ENGAGE_SPEED_MPS && speed < HANDBRAKE_ENGAGE_SPEED_MPS;
+        // not Autoware's: nothing for a fault's edge to send again (scensim #370)
+        *self.last_sent.lock().unwrap() = None;
         let control = VehicleControl {
             throttle: if stopped { 0.0 } else { pedals.throttle },
             steer,
@@ -2147,17 +2174,7 @@ impl VehicleControlBridge {
         match sync {
             None => v.apply_control(control)?,
             Some(client) => {
-                // VehicleControl is a plain C++ struct without Clone: copied field by field
-                let copy = VehicleControl {
-                    throttle: control.throttle,
-                    steer: control.steer,
-                    brake: control.brake,
-                    hand_brake: control.hand_brake,
-                    reverse: control.reverse,
-                    manual_gear_shift: control.manual_gear_shift,
-                    gear: control.gear,
-                };
-                let cmd = carla::rpc::Command::apply_vehicle_control(v.id(), copy);
+                let cmd = carla::rpc::Command::apply_vehicle_control(v.id(), copy_control(control));
                 client.lock().unwrap().apply_batch_sync(vec![cmd], false)?;
             }
         }
@@ -2177,6 +2194,46 @@ impl VehicleControlBridge {
         // pedal lag steps on it, not on /clock (scensim #201).
         let frame_stamp_ns = crate::pilot_lockstep::stamp_ns(&msg.stamp);
         (self.applier)(received, msg, self.sync.as_deref(), Some(frame_stamp_ns))
+    }
+
+    /// Sends the control CARLA holds again, through the actuator faults, when a fault's window
+    /// starts or ends at the frame being processed and no command has gone out on it yet
+    /// (scensim #370; `FaultGate::needs_resend`). Called by the main loop after the spin, so
+    /// a command drained in it has already gone out and none is sent twice. CARLA holds the
+    /// last control until another replaces it: without this, the onset frame's unfaulted
+    /// control ran one more tick whenever Autoware's next command arrived after acb had taken
+    /// the window's first frame, which it did in all fifteen v3 runs after the pause a fault
+    /// request makes. Not in lockstep, which applies a control every frame, nor in MANUAL.
+    pub fn resend_at_fault_edge(&self, faults: &crate::fault_gate::FaultGate) -> Result<()> {
+        if self.sync.is_some() || self.mode.is_manual() {
+            return Ok(());
+        }
+        let frame_ns = self.frame_ns.load(std::sync::atomic::Ordering::Relaxed);
+        if !faults.needs_resend(frame_ns) {
+            return Ok(());
+        }
+        // taken and released before the vehicle's lock: the command path holds the vehicle
+        // while it records what it sends
+        let last = self.last_sent.lock().unwrap().as_ref().map(copy_control);
+        let Some(mut control) = last else {
+            return Ok(());
+        };
+        let guard = self.vehicle.lock().unwrap();
+        let Some(ref v) = *guard else {
+            return Ok(());
+        };
+        Self::fault_control(faults, frame_ns, &mut control);
+        let sent_at = crate::apply_trace::mono_ns();
+        Self::send_control(v, &control, None)?;
+        crate::apply_trace::applied(sent_at, Some(&control));
+        tracing::info!(
+            "Actuator fault window edge at sim {frame_ns} ns without a command: the last \
+             control sent again as throttle={:.3} brake={:.3} steer={:.3} (scensim #370)",
+            control.throttle,
+            control.brake,
+            control.steer
+        );
+        Ok(())
     }
 
     /// Tell the command path which frame is being processed. Called by the main loop with
@@ -2245,6 +2302,8 @@ impl VehicleControlBridge {
                     .unwrap_or(0.0);
                 let control =
                     watchdog_stop_control(self.longitudinal.as_ref(), speed, steer, reverse);
+                // not Autoware's: nothing for a fault's edge to send again (scensim #370)
+                *self.last_sent.lock().unwrap() = None;
                 let sent_at = crate::apply_trace::mono_ns();
                 Self::send_control(v, &control, self.sync.as_deref())?;
                 crate::apply_trace::applied(sent_at, Some(&control));
