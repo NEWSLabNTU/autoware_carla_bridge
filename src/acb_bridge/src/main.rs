@@ -2212,6 +2212,11 @@ fn main() -> Result<()> {
                 last_loop_at = now;
             }
 
+            // A fault's window edge on a frame no command came for (scensim #370)
+            if let Err(e) = vehicle_control.resend_at_fault_edge(&faults) {
+                tracing::warn!("Resend at a fault's window edge failed: {e}");
+            }
+
             // Main tick: ground truth publishing
             if let Err(e) = autoware.tick(&stamp) {
                 tracing::warn!("Autoware tick failed: {}", e);

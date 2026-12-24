@@ -23,7 +23,7 @@
 //! name: it would need the physics control, which the Keeper holds to the spec. A control
 //! applied at a frame stamped in `(onset, end]` is faulted; a hold takes the value of the
 //! window's first frame and lets go on the first frame outside it. `affected` counts the
-//! window's frames. A kind that takes no value (sensor_dropout, drive_stuck, steer_stuck)
+//! window's frames by sim time, frames the main loop skipped included (scensim #370). A kind that takes no value (sensor_dropout, drive_stuck, steer_stuck)
 //! ignores whatever `value` holds: an agent that sends none leaves ROS's 0.0. Each record of
 //! an actuator fault names what CARLA does in its place (`approximation`).
 
@@ -165,6 +165,8 @@ struct State {
     /// actuator).
     actuators: BTreeMap<String, Actuator>,
     done: Vec<Done>,
+    /// The frame stamp the last control went through `on_control` at (scensim #370).
+    last_control_ns: Option<i64>,
 }
 
 struct Active {
@@ -181,7 +183,7 @@ struct Actuator {
     value: Option<f64>,
     onset: i64,
     end: i64,
-    /// Frames of the window seen.
+    /// Frames of the window that have passed by sim time, skipped ones included.
     affected: u64,
     /// A hold's value, taken at the window's first control.
     held: Option<f32>,
@@ -195,6 +197,28 @@ impl Actuator {
     /// leaves the frame a full step past it out. The onset is exact: the asking frame is out.
     fn covers(&self, at_ns: i64, step_ns: Option<i64>) -> bool {
         at_ns > self.onset && at_ns <= self.end + step_ns.unwrap_or(0) / 2
+    }
+
+    /// Counts the window's frames at the frame stamped `now_ns`, by sim time (scensim #370):
+    /// the main loop takes the newest frame when it falls behind, and a frame it skipped was
+    /// run on the faulted control all the same, so counting the frames the loop saw gave 39
+    /// of 40 and 159 of 160. The frames passed are round((min(now, end) - onset) / step),
+    /// which with the half-step rounding counts what `covers` would have counted had every
+    /// frame been seen, a skipped last frame included. Before the step is known (a fault asked
+    /// on the first frame), a covered frame counts one.
+    fn count(&mut self, now_ns: i64, step_ns: Option<i64>) {
+        if now_ns <= self.onset {
+            return;
+        }
+        match step_ns.filter(|&s| s > 0) {
+            Some(step) => {
+                let elapsed = now_ns.min(self.end) - self.onset;
+                let frames = ((elapsed as f64) / (step as f64)).round() as u64;
+                self.affected = self.affected.max(frames);
+            }
+            None if self.covers(now_ns, step_ns) => self.affected += 1,
+            None => {}
+        }
     }
 }
 
@@ -244,11 +268,9 @@ impl FaultGate {
                 });
             }
         }
-        // an actuator fault counts the frames of its window
+        // an actuator fault counts the frames of its window by sim time (scensim #370)
         for a in st.actuators.values_mut() {
-            if a.covers(now_ns, step) {
-                a.affected += 1;
-            }
+            a.count(now_ns, step);
         }
         let ended: Vec<String> = st
             .actuators
@@ -414,6 +436,7 @@ impl FaultGate {
     /// With none in force the control is left untouched.
     pub fn on_control(&self, at_ns: i64, pedals: &mut Pedals) {
         let mut st = self.lock();
+        st.last_control_ns = Some(at_ns);
         let step = st.step_ns;
         for a in st.actuators.values_mut() {
             if !a.covers(at_ns, step) {
@@ -429,6 +452,28 @@ impl FaultGate {
                 _ => {}
             }
         }
+    }
+
+    /// Whether the control CARLA holds must be sent again at the frame stamped `at_ns`
+    /// (scensim #370): a pedal fault's window starts or ends between the frame the last
+    /// control went through `on_control` at and this one. CARLA holds the last control it was
+    /// sent until another replaces it, and no command may come for a frame: the world pauses
+    /// while a fault is asked, and once it resumes it catches up faster than real time, so
+    /// Autoware's command for the window's first frame arrives after acb has taken the
+    /// next. In all fifteen v3 runs CARLA then ran the unfaulted onset control for one more
+    /// tick. The main loop asks this after the spin and, when true, sends the last control
+    /// again through `on_control`. steer_assist_loss acts in the steering dynamics, on the
+    /// next command, and is left out. False before any control.
+    pub fn needs_resend(&self, at_ns: i64) -> bool {
+        let st = self.lock();
+        let Some(last) = st.last_control_ns else {
+            return false;
+        };
+        let step = st.step_ns;
+        last != at_ns
+            && st.actuators.values().any(|a| {
+                a.kind != "steer_assist_loss" && a.covers(at_ns, step) != a.covers(last, step)
+            })
     }
 
     /// steer_assist_loss's rate at the frame stamped `at_ns`, None when none is in force: the

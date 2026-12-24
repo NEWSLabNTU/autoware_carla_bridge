@@ -295,11 +295,17 @@ faulted, where step is the world's step: the shortest interval seen between two 
 frame stamps gain about 1 ns a frame, so the window's last frame lands a few ns past
 t + duration; the tolerance keeps it, and a window covers round(duration / step) frames, while
 the frame a full step past the end stays out. The onset is exact. A hold takes the value of the window's first control and
-lets go on the first frame outside the window. `affected` counts the window's frames (30 for
-1.5 s at 20 Hz). In lockstep one control is applied per frame, so the window is exact. On the
+lets go on the first frame outside the window. `affected` counts the window's frames by sim
+time (30 for 1.5 s at 20 Hz), frames the main loop skipped while it fell behind included
+(scensim #370). In lockstep one control is applied per frame, so the window is exact. On the
 free path, controls arrive at Autoware's rate, not on frames, and CARLA keeps the last
-control applied. A scale or hold therefore ends with the first command after the window,
-which can be up to one command period late. With no fault in force, the control is the same
+control applied. So when a pedal fault's window starts or ends on a frame no command has come
+for by the end of the spin, the main loop sends the last control again through the gate
+(scensim #370): the world pauses while a fault is asked and then catches up faster than real
+time, and Autoware's command for the window's first frame used to arrive only after acb had
+taken the next one, which left the unfaulted control in force a tick longer. CARLA runs a
+control in the tick after it is sent, so what CARLA ran is faulted over the window moved one
+step later. With no fault in force, the control is the same
 bit for bit. The record on `fault_done` adds `"kind"`, `"value"` (the value it ran with,
 `null` for a kind without one) and `"approximation"` to `{"id", "sensor", "affected"}`.
 A sensor fault's record is unchanged.
