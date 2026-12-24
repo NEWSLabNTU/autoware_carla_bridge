@@ -759,3 +759,124 @@ fn the_onset_rule_is_unchanged() {
     g.on_control(BASE + 1, &mut p);
     assert_eq!(p.throttle, 0.0, "just after the onset");
 }
+
+/// Frames 0..=n from BASE with the frames in `skipped` never reaching the gate, as when the
+/// main loop falls behind and takes the newest frame; the fault was asked at frame 0.
+fn run_skipping(g: &FaultGate, n: i64, skipped: &[i64]) {
+    for k in (0..=n).filter(|k| !skipped.contains(k)) {
+        let at = BASE + k * FRAME;
+        g.on_frame(at);
+        let mut p = pedals(0.8, 0.5, 0.0);
+        g.on_control(at, &mut p);
+    }
+}
+
+#[test]
+fn a_skipped_frame_is_still_counted_scensim_370() {
+    // v3 counted the frames the loop saw: 39 of 40 when one was skipped inside the window
+    for skipped in [
+        vec![5],
+        vec![1],
+        vec![17, 18, 30],
+        vec![40],
+        vec![39, 40],
+        vec![],
+    ] {
+        let g = faulted("drive_loss", "drive", 2.0, 0.0);
+        run_skipping(&g, 42, &skipped);
+        assert_eq!(
+            affected_after(&g, BASE + 42 * FRAME),
+            40,
+            "skipped {skipped:?}"
+        );
+    }
+    let g = faulted("brake_loss", "brake", 8.0, 0.0);
+    run_skipping(&g, 162, &[3, 77, 160]);
+    assert_eq!(affected_after(&g, BASE + 162 * FRAME), 160, "8 s at 20 Hz");
+}
+
+#[test]
+fn a_skipped_frame_on_a_drifting_clock_is_still_counted() {
+    let g = faulted("drive_stuck", "drive", 2.0, 0.0);
+    for k in (0..=42_i64).filter(|k| ![12, 40].contains(k)) {
+        g.on_frame(BASE + k * (FRAME + 1));
+    }
+    assert_eq!(affected_after(&g, BASE + 42 * (FRAME + 1)), 40);
+}
+
+#[test]
+fn a_fault_asked_on_the_first_frame_counts_before_the_step_is_known() {
+    let g = faulted("drive_loss", "drive", 0.1, 0.0);
+    // frame 1 is the gate's second: the step is learnt on it
+    g.on_frame(BASE + FRAME);
+    g.on_frame(BASE + 2 * FRAME);
+    g.on_frame(BASE + 3 * FRAME);
+    assert_eq!(affected_after(&g, BASE + 3 * FRAME), 2, "0.1 s at 20 Hz");
+}
+
+#[test]
+fn a_window_start_without_a_command_asks_for_a_resend_scensim_370() {
+    // the onset frame's command went out unfaulted; the command for frame 1 never arrives
+    let g = faulted("drive_loss", "drive", 2.0, 0.0);
+    let mut last = pedals(0.6, 0.0, 0.1);
+    let mut p = last;
+    g.on_control(BASE, &mut p);
+    assert_eq!(p.throttle, 0.6, "the asking frame's command");
+    g.on_frame(BASE + FRAME);
+    assert!(g.needs_resend(BASE + FRAME), "the window starts on frame 1");
+    g.on_control(BASE + FRAME, &mut last);
+    assert_eq!(last.throttle, 0.0, "the resent control carries the fault");
+    assert_eq!(last.steer, 0.1);
+    assert!(!g.needs_resend(BASE + FRAME), "once is enough");
+    // commands come again; none asks for a resend inside the window
+    for k in 2..=40 {
+        g.on_frame(BASE + k * FRAME);
+        assert!(!g.needs_resend(BASE + k * FRAME), "frame {k}");
+        let mut p = pedals(0.6, 0.0, 0.1);
+        g.on_control(BASE + k * FRAME, &mut p);
+        assert_eq!(p.throttle, 0.0, "frame {k}");
+    }
+    // frame 41's command does not come either: the window's end asks for the unfaulted one
+    g.on_frame(BASE + 41 * FRAME);
+    assert!(
+        g.needs_resend(BASE + 41 * FRAME),
+        "the window ends after frame 40"
+    );
+    let mut p = pedals(0.6, 0.0, 0.1);
+    g.on_control(BASE + 41 * FRAME, &mut p);
+    assert_eq!(p.throttle, 0.6, "outside the window");
+    assert!(!g.needs_resend(BASE + 42 * FRAME));
+}
+
+#[test]
+fn a_hold_resent_at_its_start_holds_the_control_carla_was_running() {
+    let g = faulted("drive_stuck", "drive", 2.0, 0.0);
+    let mut p = pedals(0.42, 0.0, 0.0);
+    g.on_control(BASE, &mut p);
+    g.on_frame(BASE + FRAME);
+    assert!(g.needs_resend(BASE + FRAME));
+    let mut resent = pedals(0.42, 0.0, 0.0);
+    g.on_control(BASE + FRAME, &mut resent);
+    let mut p = pedals(0.9, 0.0, 0.0);
+    g.on_control(BASE + 2 * FRAME, &mut p);
+    assert_eq!(p.throttle, 0.42, "held at the resent control's throttle");
+}
+
+#[test]
+fn no_resend_without_a_window_edge_a_control_or_a_pedal_fault() {
+    let g = gate();
+    g.on_frame(BASE);
+    assert!(!g.needs_resend(BASE + FRAME), "no control yet");
+    let mut p = pedals(0.5, 0.0, 0.0);
+    g.on_control(BASE, &mut p);
+    assert!(!g.needs_resend(BASE + FRAME), "no fault");
+    let g = faulted("drive_loss", "drive", 2.0, 0.0);
+    assert!(!g.needs_resend(BASE + FRAME), "a fault but no control yet");
+    let g = faulted("steer_assist_loss", "steering", 2.0, 0.2);
+    let mut p = pedals(0.5, 0.0, 0.0);
+    g.on_control(BASE, &mut p);
+    assert!(
+        !g.needs_resend(BASE + FRAME),
+        "steer_assist_loss acts on the next command"
+    );
+}
